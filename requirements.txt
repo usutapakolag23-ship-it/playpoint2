@@ -1,7 +1,0 @@
-aiogram>=3.13.0
-httpx
-gpsoauth
-SpeechRecognition
-pydub
-pymongo
-playwright
