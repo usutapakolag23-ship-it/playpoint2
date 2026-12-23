@@ -1,0 +1,1010 @@
+# ============================================================
+#  Pod Check Server — ملف واحد
+#  التشغيل:  python main.py
+# ============================================================
+
+import asyncio
+import json
+import logging
+import os
+import re
+import sqlite3
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+from instagrapi import Client
+from instagrapi.exceptions import (
+    ChallengeRequired, LoginRequired, PleaseWaitFewMinutes,
+    MediaNotFound, TwoFactorRequired
+)
+from telegram import Update
+from telegram.ext import (
+    ApplicationBuilder, CommandHandler, MessageHandler,
+    filters, ContextTypes
+)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  🔑 الإعدادات الأساسية — تُقرأ من متغيرات البيئة على Railway
+# ═══════════════════════════════════════════════════════════════
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "123456:ABC-DEF...")
+ADMIN_IDS = [
+    int(x) for x in os.getenv("ADMIN_IDS", "111111111").split(",")
+    if x.strip()
+]
+
+# ═══════════════════════════════════════════════════════════════
+#  ⚙️ إعدادات أخرى
+# ═══════════════════════════════════════════════════════════════
+
+DB_PATH = os.getenv("DB_PATH", "/data/pod.db")
+SESSION_FILE = os.getenv("SESSION_FILE", "/data/ig_session.json")
+
+COLLECTION_INACTIVITY_MINUTES = int(os.getenv("COLLECTION_INACTIVITY_MINUTES", "0"))
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
+POLL_FETCH_AMOUNT = int(os.getenv("POLL_FETCH_AMOUNT", "100"))
+
+IG_DELAY_MIN = float(os.getenv("IG_DELAY_MIN", "3"))
+IG_DELAY_MAX = float(os.getenv("IG_DELAY_MAX", "8"))
+
+MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
+
+
+# ═══════════════════════════════════════════════════════════════
+#  🗄️ قاعدة البيانات (SQLite)
+# ═══════════════════════════════════════════════════════════════
+
+@contextmanager
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def db_init():
+    # تأكد من وجود مجلد البيانات
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    with db() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS kv (
+                k TEXT PRIMARY KEY,
+                v TEXT
+            );
+            CREATE TABLE IF NOT EXISTS participants (
+                ig_username TEXT PRIMARY KEY COLLATE NOCASE,
+                ig_user_id  TEXT,
+                joined_at   TEXT,
+                followed    INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS reels (
+                shortcode TEXT PRIMARY KEY,
+                url       TEXT NOT NULL,
+                owner_ig  TEXT NOT NULL,
+                added_at  TEXT
+            );
+        """)
+
+
+def kv_get(k, default=None):
+    with db() as conn:
+        r = conn.execute("SELECT v FROM kv WHERE k=?", (k,)).fetchone()
+        return r["v"] if r else default
+
+
+def kv_set(k, v):
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO kv(k,v) VALUES(?,?) "
+            "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
+            (k, str(v))
+        )
+
+
+# ═══════════════════════════════════════════════════════════════
+#  📸 غلاف إنستغرام (instagrapi)
+# ═══════════════════════════════════════════════════════════════
+
+def _new_client():
+    c = Client()
+    c.delay_range = [IG_DELAY_MIN, IG_DELAY_MAX]
+    return c
+
+
+class IGClient:
+    def __init__(self):
+        self.client = _new_client()
+        self.logged_in = False
+
+    def _load_session(self):
+        if not os.path.exists(SESSION_FILE):
+            return False
+        try:
+            with open(SESSION_FILE) as f:
+                data = json.load(f)
+            self.client.set_settings(data)
+            try:
+                self.client.account_info()
+                self.logged_in = True
+                return True
+            except Exception:
+                self.client = _new_client()
+                return False
+        except Exception:
+            return False
+
+    def _save_session(self):
+        os.makedirs(os.path.dirname(SESSION_FILE) or ".", exist_ok=True)
+        with open(SESSION_FILE, "w") as f:
+            json.dump(self.client.get_settings(), f)
+
+    def login(self, username, password):
+        if self._load_session():
+            return True, "تم تحميل جلسة سابقة بنجاح."
+        try:
+            self.client.login(username, password)
+            self._save_session()
+            self.logged_in = True
+            return True, "تم تسجيل الدخول بنجاح."
+        except TwoFactorRequired:
+            return False, "الحساب يتطلب 2FA. عطّلها أو استخدم /sessionid."
+        except ChallengeRequired:
+            return False, "إنستغرام يطلب تحقق. وافق من هاتفك ثم أعد المحاولة."
+        except Exception as e:
+            return False, f"فشل الدخول: {e}"
+
+    def login_sessionid(self, sessionid):
+        try:
+            self.client.login_by_sessionid(sessionid)
+            self._save_session()
+            self.logged_in = True
+            return True, "تم تسجيل الدخول عبر sessionid."
+        except Exception as e:
+            return False, f"فشل: {e}"
+
+    def is_logged_in(self):
+        if not self.logged_in:
+            self._load_session()
+        return self.logged_in
+
+    def list_threads(self, amount=50):
+        try:
+            threads = self.client.direct_threads(amount=amount)
+        except LoginRequired:
+            self.logged_in = False
+            return None, "انتهت صلاحية الجلسة."
+        except Exception as e:
+            return None, f"خطأ: {e}"
+        out = []
+        for t in threads:
+            try:
+                out.append({
+                    "id": str(t.id),
+                    "title": getattr(t, "thread_title", "") or "",
+                    "users": [u.username for u in (t.users or [])
+                              if hasattr(u, "username")],
+                })
+            except Exception:
+                continue
+        return out, None
+
+    def get_thread_by_id(self, thread_id):
+        threads, err = self.list_threads(amount=100)
+        if err:
+            return None, err
+        for t in threads:
+            if t["id"] == str(thread_id):
+                return t, None
+        return None, "المجموعة غير موجودة."
+
+    def send_to_thread(self, thread_id, text):
+        try:
+            self.client.direct_send(text, thread_ids=[thread_id])
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def get_thread_messages(self, thread_id, amount=30):
+        try:
+            msgs = self.client.direct_messages(thread_id, amount=amount)
+            return msgs, None
+        except LoginRequired:
+            self.logged_in = False
+            return None, "انتهت صلاحية الجلسة."
+        except Exception as e:
+            return None, str(e)
+
+    def user_id_from_username(self, username):
+        try:
+            return self.client.user_id_from_username(username), None
+        except Exception as e:
+            return None, str(e)
+
+    def username_from_user_id(self, user_id):
+        try:
+            return self.client.username_from_user_id(user_id), None
+        except Exception as e:
+            return None, str(e)
+
+    def follow_user(self, user_id):
+        try:
+            self.client.user_follow(user_id)
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def media_pk_from_url(self, url):
+        try:
+            return self.client.media_pk_from_url(url), None
+        except Exception as e:
+            return None, str(e)
+
+    def like_media(self, media_pk):
+        try:
+            self.client.media_like(media_pk)
+            return True, None
+        except Exception as e:
+            return False, str(e)
+
+    def get_comments(self, media_pk):
+        try:
+            return self.client.media_comments(media_pk, amount=0), None
+        except LoginRequired:
+            self.logged_in = False
+            return None, "انتهت صلاحية الجلسة."
+        except PleaseWaitFewMinutes:
+            return None, "تم تقييد الطلبات."
+        except MediaNotFound:
+            return None, "الريل غير موجود."
+        except Exception as e:
+            return None, str(e)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  🎯 منطق الـ Pod
+# ═══════════════════════════════════════════════════════════════
+
+USERNAME_RE = re.compile(r"^@?([A-Za-z0-9._]{1,30})$")
+REEL_RE = re.compile(
+    r"https?://(?:www\.)?instagram\.com/(?:reel|reels|p|tv)/([A-Za-z0-9_-]+)"
+)
+THREAD_URL_RE = re.compile(r"instagram\.com/direct/t/(\d+)")
+
+
+class State:
+    IDLE = "idle"
+    LOGGED_IN = "logged_in"
+    TARGET_SET = "target_set"
+    COLLECTING = "collecting"
+    COLLECTED = "collected"
+    FOLLOWING = "following"
+    FOLLOWED = "followed"
+    COLLECTING_REELS = "collecting_reels"
+    CHECKING = "checking"
+    REPORTED = "reported"
+
+
+async def retry_async(fn, *args, retries=None, label="op", **kwargs):
+    n = retries if retries is not None else MAX_RETRIES
+    for i in range(n):
+        try:
+            return await asyncio.to_thread(fn, *args, **kwargs), None
+        except Exception as e:
+            if i == n - 1:
+                return None, f"{label}: {e}"
+            await asyncio.sleep(min(30, (i + 1) * 5))
+    return None, f"{label}: فشل"
+
+
+class PodManager:
+    def __init__(self, notify):
+        self.ig = IGClient()
+        self.notify = notify
+        self.state = kv_get("state", State.IDLE)
+        self.target_thread_id = kv_get("target_thread_id")
+        self.target_thread_title = kv_get("target_thread_title")
+        self.poll_task = None
+        self._stopping = False
+        self._seen_ids: set = set()
+
+    def set_state(self, s):
+        self.state = s
+        kv_set("state", s)
+
+    def reset(self):
+        self._stop_poll()
+        self.ig = IGClient()
+        self.target_thread_id = None
+        self.target_thread_title = None
+        self._seen_ids = set()
+        with db() as conn:
+            conn.execute("DELETE FROM participants")
+            conn.execute("DELETE FROM reels")
+            conn.execute("DELETE FROM kv WHERE k LIKE 'seen_%' OR k LIKE 'activity_%'")
+        self.set_state(State.IDLE)
+
+    def load_session_if_exists(self):
+        if self.ig._load_session():
+            if self.state == State.IDLE:
+                self.set_state(State.LOGGED_IN)
+            return True
+        return False
+
+    def login(self, username, password):
+        ok, msg = self.ig.login(username, password)
+        if ok:
+            self.set_state(State.LOGGED_IN)
+        return ok, msg
+
+    def login_sessionid(self, sid):
+        ok, msg = self.ig.login_sessionid(sid)
+        if ok:
+            self.set_state(State.LOGGED_IN)
+        return ok, msg
+
+    def set_target(self, arg):
+        if not self.ig.is_logged_in():
+            return False, "لم تسجّل الدخول. استخدم /login أولاً."
+        m = THREAD_URL_RE.search(arg)
+        if m:
+            thread_id = m.group(1)
+            thread, err = self.ig.get_thread_by_id(thread_id)
+            if err:
+                return False, err
+            title = thread["title"] or f"thread-{thread_id}"
+        else:
+            threads, err = self.ig.list_threads(amount=100)
+            if err:
+                return False, err
+            match = next(
+                (t for t in threads if t["title"].lower() == arg.lower()), None
+            ) or next(
+                (t for t in threads if arg.lower() in t["title"].lower()), None
+            )
+            if not match:
+                return False, f"لم أجد '{arg}'. استخدم /threads أو /target <رابط>."
+            thread_id, title = match["id"], match["title"]
+        self.target_thread_id = thread_id
+        self.target_thread_title = title
+        kv_set("target_thread_id", thread_id)
+        kv_set("target_thread_title", title)
+        self.set_state(State.TARGET_SET)
+        return True, f"تم تحديد المجموعة: {title} (id={thread_id})"
+
+    def _load_seen(self):
+        raw = kv_get(f"seen_{self.target_thread_id}", "[]")
+        try:
+            self._seen_ids = set(json.loads(raw))
+        except Exception:
+            self._seen_ids = set()
+
+    def _save_seen(self):
+        lst = list(self._seen_ids)[-2000:]
+        self._seen_ids = set(lst)
+        kv_set(f"seen_{self.target_thread_id}", json.dumps(lst))
+
+    async def start_collection(self):
+        if not self.ig.is_logged_in():
+            return False, "لم تسجّل الدخول."
+        if not self.target_thread_id:
+            return False, "لم تحدد مجموعة. استخدم /target أولاً."
+
+        with db() as conn:
+            conn.execute("DELETE FROM participants")
+            conn.execute("DELETE FROM reels")
+
+        prompt = (
+            "📢 Pod — الجولة الأولى\n\n"
+            "كل شخص يكتب اسم المستخدم الخاص به في رسالة منفصلة.\n"
+            "الصيغة: @username (أو username فقط)\n"
+            "⚠️ بدون أي كلمة أو نص آخر في نفس الرسالة.\n"
+            "⏳ الجمع مستمر حتى يُغلق المشرف الجولة."
+        )
+        ok, err = await retry_async(
+            self.ig.send_to_thread, self.target_thread_id, prompt,
+            label="send_prompt"
+        )
+        if not ok:
+            return False, f"فشل إرسال الرسالة: {err}"
+
+        msgs, err = await retry_async(
+            self.ig.get_thread_messages, self.target_thread_id,
+            POLL_FETCH_AMOUNT, label="fetch_initial"
+        )
+        if not err and msgs:
+            self._seen_ids = {str(m.id) for m in msgs}
+            self._save_seen()
+
+        kv_set(f"activity_{self.target_thread_id}", int(time.time()))
+        self.set_state(State.COLLECTING)
+        self._start_poll()
+        return True, "بدأ الجمع. أرسل /done لإنهائه يدويًا."
+
+    async def end_collection(self):
+        if self.state != State.COLLECTING:
+            return False, "لا يوجد جمع نشط."
+        await self._finish_collection()
+        return True, "تم إنهاء الجمع."
+
+    async def _finish_collection(self):
+        self._stop_poll()
+        self.set_state(State.COLLECTED)
+        with db() as conn:
+            count = conn.execute(
+                "SELECT COUNT(*) c FROM participants"
+            ).fetchone()["c"]
+        await self.notify(
+            f"⏰ انتهى جمع الأسماء.\n👥 المشاركون: {count}\n"
+            "الخطوة التالية: /tm"
+        )
+
+    async def follow_all(self):
+        if self.state not in (
+            State.COLLECTED, State.FOLLOWING, State.FOLLOWED
+        ):
+            return False, f"الحالة لا تسمح بالمتابعة: {self.state}"
+
+        self.set_state(State.FOLLOWING)
+        with db() as conn:
+            parts = conn.execute(
+                "SELECT * FROM participants WHERE followed=0"
+            ).fetchall()
+
+        if not parts:
+            await self._send_reel_request()
+            self.set_state(State.COLLECTING_REELS)
+            self._start_poll()
+            return True, "الجميع متابَعون. طُلبت الريلز."
+
+        total = len(parts)
+        ok_n = fail_n = 0
+        for i, p in enumerate(parts, 1):
+            uid = p["ig_user_id"]
+            if not uid:
+                uid, _ = await retry_async(
+                    self.ig.user_id_from_username, p["ig_username"],
+                    label=f"uid_{p['ig_username']}"
+                )
+                if uid:
+                    with db() as conn:
+                        conn.execute(
+                            "UPDATE participants SET ig_user_id=? WHERE ig_username=?",
+                            (str(uid), p["ig_username"])
+                        )
+            if not uid:
+                fail_n += 1
+                continue
+            ok, _ = await retry_async(
+                self.ig.follow_user, uid, label=f"follow_{p['ig_username']}"
+            )
+            if ok:
+                ok_n += 1
+                with db() as conn:
+                    conn.execute(
+                        "UPDATE participants SET followed=1 WHERE ig_username=?",
+                        (p["ig_username"],)
+                    )
+            else:
+                fail_n += 1
+            if i % 25 == 0:
+                await self.notify(
+                    f"🔄 تقدّم المتابعة: {i}/{total} (نجاح {ok_n}، فشل {fail_n})"
+                )
+
+        await self._send_reel_request()
+        self.set_state(State.COLLECTING_REELS)
+        self._start_poll()
+        return True, (
+            f"✅ نجح: {ok_n} | ❌ فشل: {fail_n}\n"
+            "الآن اطلب قبول المتابعة وأرسل الريلز."
+        )
+
+    async def _send_reel_request(self):
+        msg = (
+            "🔔 تمت متابعتكم جميعًا.\n"
+            "الرجاء قبول طلب المتابعة من هذا الحساب.\n\n"
+            "📸 الآن أرسلوا رابط ريل واحد فقط لكل مشارك في رسائل منفصلة."
+        )
+        await retry_async(
+            self.ig.send_to_thread, self.target_thread_id, msg,
+            label="send_reel_request"
+        )
+
+    async def check_all(self):
+        if self.state not in (
+            State.COLLECTING_REELS, State.FOLLOWED, State.COLLECTED
+        ):
+            return False, f"الحالة لا تسمح بالفحص: {self.state}"
+
+        self._stop_poll()
+        self.set_state(State.CHECKING)
+
+        with db() as conn:
+            reels = conn.execute(
+                "SELECT * FROM reels ORDER BY added_at"
+            ).fetchall()
+            parts = conn.execute(
+                "SELECT * FROM participants ORDER BY joined_at"
+            ).fetchall()
+
+        if not reels:
+            self.set_state(State.REPORTED)
+            return False, "لا توجد ريلز."
+        if not parts:
+            self.set_state(State.REPORTED)
+            return False, "لا يوجد مشاركون."
+
+        total_reels = len(reels)
+
+        likes_ok = likes_fail = 0
+        for i, r in enumerate(reels, 1):
+            pk, err = await retry_async(
+                self.ig.media_pk_from_url, r["url"], label=f"pk_{r['shortcode']}"
+            )
+            if err or not pk:
+                likes_fail += 1
+                continue
+            ok, _ = await retry_async(
+                self.ig.like_media, pk, label=f"like_{r['shortcode']}"
+            )
+            if ok:
+                likes_ok += 1
+            else:
+                likes_fail += 1
+            await asyncio.sleep(2)
+            if i % 20 == 0:
+                await self.notify(f"👍 إعجاب: {i}/{total_reels}")
+
+        lines = [
+            "📊 تقرير فحص الـ Pod",
+            f"👥 المشاركون: {len(parts)} | 🎬 الريلز: {total_reels} | "
+            f"👍 إعجاب: {likes_ok}/{total_reels}",
+            "",
+        ]
+        per_participant = {
+            p["ig_username"]: {"total": 0, "passed": 0} for p in parts
+        }
+
+        for i, r in enumerate(reels, 1):
+            pk, err = await retry_async(
+                self.ig.media_pk_from_url, r["url"],
+                label=f"pk_{r['shortcode']}"
+            )
+            if err or not pk:
+                lines.append(f"⚠️ خطأ تحميل {r['shortcode']}: {err}")
+                continue
+            comments, err = await retry_async(
+                self.ig.get_comments, pk, label=f"comments_{r['shortcode']}"
+            )
+            if err or comments is None:
+                lines.append(f"⚠️ خطأ تعليقات {r['shortcode']}: {err}")
+                continue
+
+            commenters = set()
+            for c in comments:
+                try:
+                    commenters.add(c.user.username.lower())
+                except Exception:
+                    pass
+
+            lines.append(f"🎬 ريل @{r['owner_ig']} — {r['shortcode']}")
+            for p in parts:
+                u = p["ig_username"]
+                per_participant[u]["total"] += 1
+                if u.lower() in commenters:
+                    lines.append(f"  ✅ @{u}")
+                    per_participant[u]["passed"] += 1
+                else:
+                    lines.append(f"  ❌ @{u}")
+            lines.append("")
+            await asyncio.sleep(2)
+            if i % 10 == 0:
+                await self.notify(f"🔍 فحص التعليقات: {i}/{total_reels}")
+
+        lines.append("━" * 25)
+        lines.append("📋 ملخص لكل مشارك")
+        for u, st in per_participant.items():
+            if st["total"] == 0:
+                continue
+            icon = "✅" if st["passed"] == st["total"] else "❌"
+            lines.append(f"{icon} @{u} — {st['passed']}/{st['total']} ريل")
+
+        self.set_state(State.REPORTED)
+        return True, "\n".join(lines)
+
+    def _start_poll(self):
+        self._stopping = False
+        if self.poll_task and not self.poll_task.done():
+            self.poll_task.cancel()
+        self.poll_task = asyncio.create_task(self._poll_loop())
+
+    def _stop_poll(self):
+        self._stopping = True
+        if self.poll_task and not self.poll_task.done():
+            self.poll_task.cancel()
+
+    async def _poll_loop(self):
+        self._load_seen()
+        try:
+            while not self._stopping:
+                if self.state not in (State.COLLECTING, State.COLLECTING_REELS):
+                    break
+
+                msgs, err = await retry_async(
+                    self.ig.get_thread_messages, self.target_thread_id,
+                    POLL_FETCH_AMOUNT, label="poll"
+                )
+                if err:
+                    await asyncio.sleep(POLL_INTERVAL * 2)
+                    continue
+
+                before_count = self._count_participants()
+                for m in reversed(msgs or []):
+                    mid = str(m.id)
+                    if mid in self._seen_ids:
+                        continue
+                    self._seen_ids.add(mid)
+                    await self._handle_message(m)
+                self._save_seen()
+
+                after_count = self._count_participants()
+                if after_count > before_count:
+                    kv_set(f"activity_{self.target_thread_id}", int(time.time()))
+                    await self.notify(f"✅ مشارك جديد: الإجمالي {after_count}")
+
+                if (COLLECTION_INACTIVITY_MINUTES > 0
+                        and self.state == State.COLLECTING):
+                    last_act = int(kv_get(
+                        f"activity_{self.target_thread_id}", "0"
+                    ) or 0)
+                    if last_act and (time.time() - last_act
+                                     >= COLLECTION_INACTIVITY_MINUTES * 60):
+                        await self._finish_collection()
+                        break
+
+                await asyncio.sleep(POLL_INTERVAL)
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            print(f"[poll] fatal: {e}")
+
+    def _count_participants(self):
+        with db() as conn:
+            return conn.execute(
+                "SELECT COUNT(*) c FROM participants"
+            ).fetchone()["c"]
+
+    async def _handle_message(self, m):
+        text = (getattr(m, "text", "") or "").strip()
+        if not text:
+            return
+        user_id = getattr(m, "user_id", None)
+        if not user_id:
+            return
+
+        username, _ = await retry_async(
+            self.ig.username_from_user_id, user_id, label="uid_to_name"
+        )
+        if not username:
+            return
+        try:
+            if username.lower() == self.ig.client.username.lower():
+                return
+        except Exception:
+            pass
+
+        with db() as conn:
+            is_participant = conn.execute(
+                "SELECT 1 FROM participants WHERE ig_username=? COLLATE NOCASE",
+                (username,)
+            ).fetchone() is not None
+
+        if self.state == State.COLLECTING:
+            mm = USERNAME_RE.match(text)
+            if mm:
+                parsed = mm.group(1)
+                if parsed.lower() == username.lower():
+                    with db() as conn:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO participants"
+                            "(ig_username, ig_user_id, joined_at) VALUES(?,?,?)",
+                            (username, str(user_id),
+                             datetime.now(timezone.utc).isoformat())
+                        )
+                else:
+                    await self.notify(
+                        f"⚠️ @{username} كتب اسمًا مختلفًا: «{parsed}» — تُجوهل."
+                    )
+
+        if self.state in (State.COLLECTING, State.COLLECTING_REELS,
+                          State.FOLLOWED):
+            for match in REEL_RE.finditer(text):
+                sc = match.group(1)
+                url = f"https://www.instagram.com/reel/{sc}/"
+                if not is_participant:
+                    await self.notify(
+                        f"⚠️ @{username} أرسل ريل لكنه غير مسجّل — تُجوهل."
+                    )
+                    continue
+                with db() as conn:
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO reels"
+                        "(shortcode, url, owner_ig, added_at) VALUES(?,?,?,?)",
+                        (sc, url, username,
+                         datetime.now(timezone.utc).isoformat())
+                    )
+                if cur.rowcount:
+                    await self.notify(f"✅ ريل @{username}: {sc}")
+
+
+# ═══════════════════════════════════════════════════════════════
+#  🤖 بوت تيليجرام
+# ═══════════════════════════════════════════════════════════════
+
+logging.basicConfig(
+    format="%(asctime)s | %(levelname)s | %(message)s",
+    level=logging.INFO
+)
+logger = logging.getLogger("podbot")
+
+_app = None
+pod = None
+pending_login = {}
+
+
+def is_admin(update: Update) -> bool:
+    return update.effective_user.id in ADMIN_IDS
+
+
+async def notify(text: str):
+    if _app is None:
+        return
+    for admin_id in ADMIN_IDS:
+        try:
+            await _app.bot.send_message(admin_id, text, parse_mode="HTML")
+        except Exception as e:
+            logger.warning(f"notify failed: {e}")
+
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    text = (
+        "🤖 Pod Check Server\n\n"
+        "التسلسل:\n"
+        "1) /login — تسجيل دخول حساب الفحص\n"
+        "2) أضف الحساب يدويًا لمجموعة إنستغرام\n"
+        "3) /threads — عرض المجموعات\n"
+        "4) /target <اسم أو رابط> — تحديد المجموعة\n"
+        "5) /check — بدء جمع الأسماء\n"
+        "6) /done — إنهاء الجمع يدويًا\n"
+        "7) /tm — متابعتهم + طلب الريلز\n"
+        "8) /tm1 — إعجاب + فحص التعليقات + تقرير\n\n"
+        "أوامر أخرى:\n"
+        "/sessionid <cookie> — دخول عبر sessionid\n"
+        "/report — إعادة إرسال آخر تقرير\n"
+        "/status — الحالة الحالية\n"
+        "/reset — إعادة تعيين"
+    )
+    await update.message.reply_text(text)
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    pending_login[update.effective_user.id] = {"stage": "username"}
+    await update.message.reply_text("أرسل اسم المستخدم / البريد / الهاتف:")
+
+
+async def cmd_sessionid(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text("الاستخدام: /sessionid <cookie>")
+        return
+    sid = " ".join(context.args)
+    await update.message.reply_text("⏳ جاري الدخول...")
+    ok, msg = await asyncio.to_thread(pod.login_sessionid, sid)
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
+async def cmd_threads(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    if not pod.ig.is_logged_in():
+        await update.message.reply_text("سجّل الدخول أولاً عبر /login.")
+        return
+    await update.message.reply_text("⏳ جاري جلب المجموعات...")
+    threads, err = await asyncio.to_thread(pod.ig.list_threads, 100)
+    if err:
+        await update.message.reply_text(f"❌ {err}")
+        return
+    lines = ["Direct Threads:"]
+    for t in threads:
+        title = t["title"] or "(بدون اسم)"
+        lines.append(f"• {title} — {len(t['users'])} عضو — id={t['id']}")
+    text = "\n".join(lines)
+    for i in range(0, len(text), 3800):
+        await update.message.reply_text(text[i:i+3800])
+
+
+async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    if not context.args:
+        await update.message.reply_text(
+            "الاستخدام: /target <اسم المجموعة أو رابط>"
+        )
+        return
+    arg = " ".join(context.args)
+    ok, msg = await asyncio.to_thread(pod.set_target, arg)
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
+async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    ok, msg = await pod.start_collection()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
+async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    ok, msg = await pod.end_collection()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
+async def cmd_tm(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    await update.message.reply_text("⏳ جاري المتابعة...")
+    ok, msg = await pod.follow_all()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+
+async def cmd_tm1(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    await update.message.reply_text(
+        "⏳ فحص قيد التنفيذ... قد يستغرق دقائق حسب حجم المجموعة."
+    )
+    ok, msg = await pod.check_all()
+    if not ok:
+        await update.message.reply_text(f"❌ {msg}")
+        return
+    kv_set("last_report", msg)
+    for i in range(0, len(msg), 3800):
+        await update.message.reply_text(msg[i:i+3800])
+
+
+async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    last = kv_get("last_report", "")
+    if not last:
+        await update.message.reply_text("لا يوجد تقرير بعد. شغّل /tm1.")
+        return
+    for i in range(0, len(last), 3800):
+        await update.message.reply_text(last[i:i+3800])
+
+
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    with db() as conn:
+        p_count = conn.execute(
+            "SELECT COUNT(*) c FROM participants"
+        ).fetchone()["c"]
+        r_count = conn.execute(
+            "SELECT COUNT(*) c FROM reels"
+        ).fetchone()["c"]
+        f_count = conn.execute(
+            "SELECT COUNT(*) c FROM participants WHERE followed=1"
+        ).fetchone()["c"]
+    text = (
+        "📊 الحالة الحالية\n"
+        f"• state: {pod.state}\n"
+        f"• logged_in: {pod.ig.logged_in}\n"
+        f"• target: {pod.target_thread_title or '—'} "
+        f"(id={pod.target_thread_id})\n"
+        f"• المشاركون: {p_count}\n"
+        f"• متابَعون: {f_count}/{p_count}\n"
+        f"• الريلز: {r_count}"
+    )
+    await update.message.reply_text(text)
+
+
+async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    pod.reset()
+    pending_login.clear()
+    await update.message.reply_text("✅ تمت إعادة التعيين.")
+
+
+async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    uid = update.effective_user.id
+    if uid not in pending_login:
+        return
+
+    stage = pending_login[uid]["stage"]
+    text = update.message.text.strip()
+
+    if stage == "username":
+        pending_login[uid]["username"] = text
+        pending_login[uid]["stage"] = "password"
+        await update.message.reply_text("أرسل كلمة المرور:")
+        return
+
+    if stage == "password":
+        username = pending_login[uid]["username"]
+        password = text
+        del pending_login[uid]
+        await update.message.reply_text("⏳ جاري تسجيل الدخول...")
+        ok, msg = await asyncio.to_thread(pod.login, username, password)
+        await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+        if ok:
+            await update.message.reply_text(
+                "📌 الخطوة التالية:\n"
+                "1) أضف هذا الحساب يدويًا إلى مجموعة إنستغرام.\n"
+                "2) ثم أرسل /threads لعرض المجموعات.\n"
+                "3) ثم /target <اسم المجموعة أو رابطها>."
+            )
+
+
+async def _post_init(_application):
+    global pod
+    if pod.load_session_if_exists():
+        logger.info("Session loaded.")
+    if pod.state == State.COLLECTING:
+        pod._start_poll()
+        logger.info("Resumed collection.")
+    elif pod.state == State.COLLECTING_REELS:
+        pod._start_poll()
+        logger.info("Resumed reels collection.")
+
+
+def main():
+    global _app, pod
+    db_init()
+    pod = PodManager(notify)
+    _app = (
+        ApplicationBuilder()
+        .token(TELEGRAM_TOKEN)
+        .post_init(_post_init)
+        .build()
+    )
+    _app.add_handler(CommandHandler("start", cmd_start))
+    _app.add_handler(CommandHandler("help", cmd_start))
+    _app.add_handler(CommandHandler("login", cmd_login))
+    _app.add_handler(CommandHandler("sessionid", cmd_sessionid))
+    _app.add_handler(CommandHandler("threads", cmd_threads))
+    _app.add_handler(CommandHandler("target", cmd_target))
+    _app.add_handler(CommandHandler("check", cmd_check))
+    _app.add_handler(CommandHandler("done", cmd_done))
+    _app.add_handler(CommandHandler("tm", cmd_tm))
+    _app.add_handler(CommandHandler("tm1", cmd_tm1))
+    _app.add_handler(CommandHandler("report", cmd_report))
+    _app.add_handler(CommandHandler("status", cmd_status))
+    _app.add_handler(CommandHandler("reset", cmd_reset))
+    _app.add_handler(
+        MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
+    )
+    print("✅ Bot server running...")
+    _app.run_polling()
+
+
+if __name__ == "__main__":
+    main()
