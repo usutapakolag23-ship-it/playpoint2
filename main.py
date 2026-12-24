@@ -22,7 +22,7 @@ from telegram.ext import (
 
 
 # ═══════════════════════════════════════════════════════════════
-#  الإعدادات (تُقرأ من Railway Variables)
+#  الإعدادات
 # ═══════════════════════════════════════════════════════════════
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8550284198:AAH3Y9mq8y5_ODzR-QMpCTACnbaSNP-xOSo")
@@ -104,12 +104,18 @@ def kv_set(k, v):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  غلاف إنستغرام
+#  غلاف إنستغرام (محدّث)
 # ═══════════════════════════════════════════════════════════════
 
 def _new_client():
     c = Client()
     c.delay_range = [IG_DELAY_MIN, IG_DELAY_MAX]
+    # instagrapi 3.x 默认使用 curl_cffi + HTTP/2
+    # 兼容旧会话：如果加载的 settings 含旧 app_version，强制覆盖
+    try:
+        c.set_retry_config(private_transport="curl")
+    except Exception:
+        pass
     return c
 
 
@@ -121,22 +127,11 @@ class IGClient:
         self.me_username = None
 
     def _apply_device(self):
+        """使用 instagrapi 3.x 内置的最新设备配置，不再手动覆盖。
+        仅在需要时补充 locale/country/proxy。"""
         try:
-            self.client.set_device({
-                "app_version": "410.0.0.0.96",
-                "android_version": 33,
-                "android_release": "13",
-                "dpi": "480dpi",
-                "resolution": "1080x2400",
-                "manufacturer": "Xiaomi",
-                "device": "surya",
-                "model": "M2007J20CG",
-                "cpu": "qcom",
-            })
-            self.client.set_user_agent(
-                "Instagram 410.0.0.0.96 Android (33/13; 480dpi; 1080x2400; "
-                "xiaomi; M2007J20CG; surya; qcom; en_US; 641123490)"
-            )
+            # 3.x 自带最新 Android profile（如 446.0.0.49.77）
+            # 手动 set_device 反而可能覆盖成旧版本导致 unsupported_version
             self.client.set_locale("en_US")
             self.client.set_country("US")
             self.client.set_timezone_offset(0)
@@ -154,16 +149,30 @@ class IGClient:
                 "الأسباب: 1) sessionid منتهي أو محروق. "
                 "2) IP سيرفر Railway محظور مؤقتاً. "
                 "3) تحتاج بروكسي سكني IG_PROXY.\n"
-                "الحل: استخدم /login بالاسم وكلمة المرور، أو أضف IG_PROXY."
+                "الحل: استخدم /sessionid، أو أضف IG_PROXY."
             )
-        if "challenge" in low:
-            return "إنستغرام يطلب تحقق (Challenge). افتح تطبيق إنستغرام على الهاتف ووافق ثم أعد /login."
+        if "unsupported_version" in low or "out of date" in low:
+            return (
+                "إصدار التطبيق قديم. تأكد من تثبيت instagrapi>=3.2.0 "
+                "واحذف SESSION_FILE القديم ثم أعد /login."
+            )
+        if "challenge" in low or "bloks" in low:
+            return (
+                "APPROVAL_NEEDED: إنستغرام يطلب تحقق.\n"
+                "افتح تطبيق إنستغرام على هاتفك ووافق على 'هل كان هذا أنت؟' "
+                "ثم أعد /login أو استخدم /sessionid."
+            )
         if "two-factor" in low or "2fa" in low:
             return "الحساب يتطلب 2FA. عطّلها مؤقتاً أو استخدم /sessionid."
         if "login_required" in low or "login required" in low:
             return "انتهت صلاحية الجلسة. أعد تسجيل الدخول عبر /login."
         if "please wait" in low:
             return "إنستغرام يطلب الانتظار (تقييد مؤقت). انتظر 5–15 دقيقة."
+        if "badpassword" in low or "password" in low:
+            return (
+                "كلمة المرور مرفوضة. قد يكون السبب حظر IP/جهاز وليس كلمة المرور.\n"
+                "جرّب: 1) انتظر ساعة، 2) استخدم sessionid، 3) أضف IG_PROXY سكني."
+            )
         return f"فشل: {msg}"
 
     # ---------- الجلسة ----------
@@ -192,7 +201,8 @@ class IGClient:
             with open(SESSION_FILE) as f:
                 data = json.load(f)
             self.client = _new_client()
-            self.client.set_settings(data)
+            # 关键：override_app_version=True 防止旧会话的旧版本号被重放
+            self.client.set_settings(data, override_app_version=True)
             self._apply_device()
             try:
                 info = self.client.account_info()
@@ -218,15 +228,21 @@ class IGClient:
             self.client = _new_client()
             self._apply_device()
             self.client.login(username, password)
+            # 登录后立即验证；若触发 Bloks/Challenge 会在这里抛出
             info = self.client.account_info()
             self.me_username = info.username
             self._save_session()
             self.logged_in = True
             return True, f"تم تسجيل الدخول بنجاح إلى @{info.username}"
+        except ChallengeRequired as e:
+            # 手机端“是否是你本人”确认场景
+            return False, (
+                "APPROVAL_NEEDED: إنستغرام يطلب تأكيد تسجيل الدخول.\n"
+                "افتح تطبيق إنستغرام على هاتفك، اضغط 'نعم هذا أنا'، "
+                "ثم أعد إرسال /login."
+            )
         except TwoFactorRequired:
             return False, "الحساب يتطلب 2FA. عطّلها مؤقتاً أو استخدم /sessionid."
-        except ChallengeRequired:
-            return False, "إنستغرام يطلب تحقق. وافق من هاتفك ثم أعد /login."
         except Exception as e:
             return False, self._friendly_error(e)
 
@@ -249,6 +265,11 @@ class IGClient:
                 self._save_session()
                 self.logged_in = True
                 return True, f"تم الدخول عبر sessionid إلى @{info.username}"
+            except ChallengeRequired:
+                return False, (
+                    "APPROVAL_NEEDED: sessionid يحتاج تأكيد من الهاتف.\n"
+                    "وافق في تطبيق إنستغرام ثم أعد /sessionid."
+                )
             except Exception as e:
                 last_err = e
         return False, self._friendly_error(last_err) if last_err else "فشل غير معروف."
@@ -355,7 +376,7 @@ class IGClient:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  منطق الـ Pod
+#  منطق الـ Pod (بدون تغيير جوهري)
 # ═══════════════════════════════════════════════════════════════
 
 USERNAME_RE = re.compile(r"^@?([A-Za-z0-9._]{1,30})$")
@@ -883,9 +904,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     text = (
-        "🤖 Pod Check Server\n\n"
+        "🤖 Pod Check Server (instagrapi 3.x)\n\n"
         "التسلسل:\n"
-        "1) /login — تسجيل دخول حساب الفحص (يجبر دخول جديد)\n"
+        "1) /login — تسجيل دخول حساب الفحص\n"
         "2) أضف الحساب يدويًا لمجموعة إنستغرام\n"
         "3) /threads — عرض المجموعات\n"
         "4) /target <اسم أو رابط> — تحديد المجموعة\n"
@@ -895,7 +916,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "8) /tm1 — إعجاب + فحص التعليقات + تقرير\n\n"
         "أوامر أخرى:\n"
         "/logout — حذف الجلسة والخروج\n"
-        "/sessionid <cookie> — دخول عبر sessionid\n"
+        "/sessionid <cookie> — دخول عبر sessionid (الأكثر استقرارًا)\n"
         "/report — إعادة إرسال آخر تقرير\n"
         "/status — الحالة الحالية\n"
         "/reset — إعادة تعيين"
@@ -931,6 +952,12 @@ async def cmd_sessionid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sid = " ".join(context.args)
     await update.message.reply_text("⏳ جاري الدخول...")
     ok, msg = await asyncio.to_thread(pod.login_sessionid, sid)
+    if not ok and msg.startswith("APPROVAL_NEEDED"):
+        await update.message.reply_text(
+            "🔔 **تأكيد مطلوب من الهاتف**\n"
+            "افتح تطبيق إنستغرام ووافق على تسجيل الدخول، ثم أعد /sessionid."
+        )
+        return
     await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
 
 
@@ -1071,8 +1098,16 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username = pending_login[uid]["username"]
         password = text
         del pending_login[uid]
-        await update.message.reply_text("⏳ جاري تسجيل الدخول (دخول جديد)...")
+        await update.message.reply_text("⏳ جاري تسجيل الدخول...")
         ok, msg = await asyncio.to_thread(pod.login, username, password, True)
+        if not ok and msg.startswith("APPROVAL_NEEDED"):
+            await update.message.reply_text(
+                "🔔 **تأكيد مطلوب من الهاتف**\n"
+                "افتح تطبيق إنستغرام على هاتفك، وسترى رسالة "
+                "'هل كان هذا أنت؟'، اضغط 'نعم هذا أنا'.\n"
+                "بعد الموافقة، أعد إرسال /login."
+            )
+            return
         await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
         if ok:
             await update.message.reply_text(
@@ -1080,9 +1115,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "الخطوة التالية:\n"
                 "1) أضف هذا الحساب يدويًا إلى مجموعة إنستغرام.\n"
                 "2) ثم أرسل /threads لعرض المجموعات.\n"
-                "3) ثم /target <اسم المجموعة أو رابطها>.\n\n"
-                "ملاحظة: الدخول عبر /login يُنشئ جهاز Android جديدًا يظهر في "
-                "«تسجيلات الدخول النشطة» داخل إنستغرام."
+                "3) ثم /target <اسم المجموعة أو رابطها>."
             )
 
 
@@ -1125,7 +1158,7 @@ def main():
     _app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
-    print("✅ Bot server running...")
+    print("✅ Bot server running (instagrapi 3.x)...")
     _app.run_polling()
 
 
