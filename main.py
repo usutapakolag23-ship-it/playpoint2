@@ -14,10 +14,13 @@ from instagrapi.exceptions import (
     ChallengeRequired, LoginRequired, PleaseWaitFewMinutes,
     MediaNotFound, TwoFactorRequired
 )
-from telegram import Update
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    ReplyKeyboardMarkup, KeyboardButton
+)
 from telegram.ext import (
     ApplicationBuilder, CommandHandler, MessageHandler,
-    filters, ContextTypes
+    CallbackQueryHandler, filters, ContextTypes
 )
 
 
@@ -25,9 +28,9 @@ from telegram.ext import (
 #  الإعدادات
 # ═══════════════════════════════════════════════════════════════
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8550284198:AAH3Y9mq8y5_ODzR-QMpCTACnbaSNP-xOSo")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "123456:ABC-DEF...")
 ADMIN_IDS = [
-    int(x) for x in os.getenv("ADMIN_IDS", "8671782983").split(",")
+    int(x) for x in os.getenv("ADMIN_IDS", "111111111").split(",")
     if x.strip()
 ]
 
@@ -37,8 +40,8 @@ SESSION_FILE = os.getenv("SESSION_FILE", "/data/ig_session.json")
 IG_PROXY = os.getenv("IG_PROXY", "").strip()
 
 COLLECTION_INACTIVITY_MINUTES = int(os.getenv("COLLECTION_INACTIVITY_MINUTES", "0"))
-POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
-POLL_FETCH_AMOUNT = int(os.getenv("POLL_FETCH_AMOUNT", "100"))
+POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "12"))
+POLL_FETCH_AMOUNT = int(os.getenv("POLL_FETCH_AMOUNT", "50"))
 
 IG_DELAY_MIN = float(os.getenv("IG_DELAY_MIN", "3"))
 IG_DELAY_MAX = float(os.getenv("IG_DELAY_MAX", "8"))
@@ -104,16 +107,18 @@ def kv_set(k, v):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  غلاف إنستغرام (محدّث)
+#  غلاف إنستغرام
 # ═══════════════════════════════════════════════════════════════
 
 def _new_client():
     c = Client()
     c.delay_range = [IG_DELAY_MIN, IG_DELAY_MAX]
-    # instagrapi 3.x 默认使用 curl_cffi + HTTP/2
-    # 兼容旧会话：如果加载的 settings 含旧 app_version，强制覆盖
     try:
         c.set_retry_config(private_transport="curl")
+    except Exception:
+        pass
+    try:
+        c.request_timeout = 20
     except Exception:
         pass
     return c
@@ -127,11 +132,7 @@ class IGClient:
         self.me_username = None
 
     def _apply_device(self):
-        """使用 instagrapi 3.x 内置的最新设备配置，不再手动覆盖。
-        仅在需要时补充 locale/country/proxy。"""
         try:
-            # 3.x 自带最新 Android profile（如 446.0.0.49.77）
-            # 手动 set_device 反而可能覆盖成旧版本导致 unsupported_version
             self.client.set_locale("en_US")
             self.client.set_country("US")
             self.client.set_timezone_offset(0)
@@ -175,7 +176,6 @@ class IGClient:
             )
         return f"فشل: {msg}"
 
-    # ---------- الجلسة ----------
     def logout(self):
         try:
             if self.logged_in and self.client:
@@ -201,7 +201,6 @@ class IGClient:
             with open(SESSION_FILE) as f:
                 data = json.load(f)
             self.client = _new_client()
-            # 关键：override_app_version=True 防止旧会话的旧版本号被重放
             self.client.set_settings(data, override_app_version=True)
             self._apply_device()
             try:
@@ -228,14 +227,12 @@ class IGClient:
             self.client = _new_client()
             self._apply_device()
             self.client.login(username, password)
-            # 登录后立即验证；若触发 Bloks/Challenge 会在这里抛出
             info = self.client.account_info()
             self.me_username = info.username
             self._save_session()
             self.logged_in = True
             return True, f"تم تسجيل الدخول بنجاح إلى @{info.username}"
-        except ChallengeRequired as e:
-            # 手机端“是否是你本人”确认场景
+        except ChallengeRequired:
             return False, (
                 "APPROVAL_NEEDED: إنستغرام يطلب تأكيد تسجيل الدخول.\n"
                 "افتح تطبيق إنستغرام على هاتفك، اضغط 'نعم هذا أنا'، "
@@ -279,7 +276,6 @@ class IGClient:
             self._load_session()
         return self.logged_in
 
-    # ---------- Direct Threads ----------
     def list_threads(self, amount=50):
         try:
             threads = self.client.direct_threads(amount=amount)
@@ -327,7 +323,6 @@ class IGClient:
         except Exception as e:
             return None, self._friendly_error(e)
 
-    # ---------- Users / Follow ----------
     def user_id_from_username(self, username):
         try:
             return self.client.user_id_from_username(username), None
@@ -347,7 +342,6 @@ class IGClient:
         except Exception as e:
             return False, self._friendly_error(e)
 
-    # ---------- Media ----------
     def media_pk_from_url(self, url):
         try:
             return self.client.media_pk_from_url(url), None
@@ -376,7 +370,7 @@ class IGClient:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  منطق الـ Pod (بدون تغيير جوهري)
+#  منطق الـ Pod
 # ═══════════════════════════════════════════════════════════════
 
 USERNAME_RE = re.compile(r"^@?([A-Za-z0-9._]{1,30})$")
@@ -430,14 +424,46 @@ class PodManager:
         self._stopping = False
         self._seen_ids: set = set()
 
-    def set_state(self, s):
+    def _push_history(self, prev_state):
+        hist = []
+        raw = kv_get("state_history", "[]")
+        try:
+            hist = json.loads(raw)
+        except Exception:
+            hist = []
+        hist.append(prev_state)
+        hist = hist[-20:]
+        kv_set("state_history", json.dumps(hist))
+
+    def set_state(self, s, record=True):
+        if record and s != self.state:
+            self._push_history(self.state)
         self.state = s
         kv_set("state", s)
+
+    async def go_back(self):
+        raw = kv_get("state_history", "[]")
+        try:
+            hist = json.loads(raw)
+        except Exception:
+            hist = []
+        if not hist:
+            return False, "لا يوجد خطوة سابقة للرجوع إليها."
+        prev = hist.pop()
+        kv_set("state_history", json.dumps(hist))
+        self.state = prev
+        kv_set("state", prev)
+        if prev == State.COLLECTING:
+            self._start_poll()
+        elif prev not in (State.COLLECTING, State.COLLECTING_REELS):
+            self._stop_poll()
+        return True, f"⬅️ تم الرجوع إلى: {prev}"
 
     def reset(self):
         self._stop_poll()
         self.ig.logout()
         kv_set("ig_username", "")
+        kv_set("state_history", "[]")
         self.target_thread_id = None
         self.target_thread_title = None
         self._seen_ids = set()
@@ -445,13 +471,13 @@ class PodManager:
             conn.execute("DELETE FROM participants")
             conn.execute("DELETE FROM reels")
             conn.execute("DELETE FROM kv WHERE k LIKE 'seen_%' OR k LIKE 'activity_%'")
-        self.set_state(State.IDLE)
+        self.set_state(State.IDLE, record=False)
 
     def load_session_if_exists(self):
         if self.ig._load_session():
             kv_set("ig_username", self.ig.me_username or "")
             if self.state == State.IDLE:
-                self.set_state(State.LOGGED_IN)
+                self.set_state(State.LOGGED_IN, record=False)
             return True
         return False
 
@@ -514,7 +540,7 @@ class PodManager:
             self._seen_ids = set()
 
     def _save_seen(self):
-        lst = list(self._seen_ids)[-2000:]
+        lst = list(self._seen_ids)[-3000:]
         self._seen_ids = set(lst)
         kv_set(f"seen_{self.target_thread_id}", json.dumps(lst))
 
@@ -587,6 +613,7 @@ class PodManager:
 
         if not parts:
             await self._send_reel_request()
+            await asyncio.sleep(3)
             self.set_state(State.COLLECTING_REELS)
             self._start_poll()
             return True, "الجميع متابَعون. طُلبت الريلز."
@@ -627,6 +654,7 @@ class PodManager:
                 )
 
         await self._send_reel_request()
+        await asyncio.sleep(3)
         self.set_state(State.COLLECTING_REELS)
         self._start_poll()
         return True, (
@@ -670,7 +698,6 @@ class PodManager:
             return False, "لا يوجد مشاركون."
 
         total_reels = len(reels)
-
         likes_ok = likes_fail = 0
         for i, r in enumerate(reels, 1):
             pk, err = await retry_async(
@@ -809,17 +836,63 @@ class PodManager:
                 "SELECT COUNT(*) c FROM participants"
             ).fetchone()["c"]
 
-    async def _handle_message(self, m):
+    def _extract_codes_and_texts(self, m):
+        texts = []
         text = (getattr(m, "text", "") or "").strip()
-        if not text:
+        if text:
+            texts.append(text)
+
+        for attr in ("clip", "media_share", "xma_share", "story_share"):
+            obj = getattr(m, attr, None)
+            if obj is None:
+                continue
+            code = None
+            if isinstance(obj, dict):
+                code = obj.get("code") or obj.get("shortcode")
+                if not code and isinstance(obj.get("media"), dict):
+                    code = obj["media"].get("code") or obj["media"].get("shortcode")
+            else:
+                code = getattr(obj, "code", None) or getattr(obj, "shortcode", None)
+                if not code and hasattr(obj, "media"):
+                    med = getattr(obj, "media", None)
+                    if med:
+                        code = getattr(med, "code", None) or getattr(med, "shortcode", None)
+            if code:
+                texts.append(f"https://www.instagram.com/reel/{code}/")
+
+        link = getattr(m, "link", None)
+        if link:
+            if isinstance(link, dict):
+                for k in ("url", "text", "link_url"):
+                    v = link.get(k)
+                    if v:
+                        texts.append(str(v))
+            else:
+                texts.append(str(link))
+
+        return texts
+
+    async def _handle_message(self, m):
+        texts = self._extract_codes_and_texts(m)
+        if not texts:
             return
+
         user_id = getattr(m, "user_id", None)
         if not user_id:
             return
 
-        username, _ = await retry_async(
-            self.ig.username_from_user_id, user_id, label="uid_to_name"
-        )
+        username = None
+        try:
+            uobj = getattr(m, "user", None)
+            if uobj is not None:
+                username = getattr(uobj, "username", None)
+        except Exception:
+            username = None
+
+        if not username:
+            username, _ = await retry_async(
+                self.ig.username_from_user_id, user_id, label="uid_to_name"
+            )
         if not username:
             return
 
@@ -833,42 +906,96 @@ class PodManager:
                 (username,)
             ).fetchone() is not None
 
-        if self.state == State.COLLECTING:
-            mm = USERNAME_RE.match(text)
-            if mm:
-                parsed = mm.group(1)
-                if parsed.lower() == username.lower():
+        if self.state in (State.COLLECTING, State.COLLECTED, State.FOLLOWING,
+                          State.FOLLOWED, State.COLLECTING_REELS):
+            for t in texts:
+                mm = USERNAME_RE.match(t)
+                if mm:
+                    parsed = mm.group(1)
+                    if parsed.lower() == username.lower() or is_participant:
+                        with db() as conn:
+                            cur = conn.execute(
+                                "INSERT OR IGNORE INTO participants"
+                                "(ig_username, ig_user_id, joined_at) VALUES(?,?,?)",
+                                (username, str(user_id),
+                                 datetime.now(timezone.utc).isoformat())
+                            )
+                        if cur.rowcount:
+                            await self.notify(f"✅ مشارك جديد: @{username}")
+                    else:
+                        await self.notify(
+                            f"⚠️ @{username} كتب اسمًا مختلفًا: «{parsed}» — تُجوهل."
+                        )
+
+        if self.state in (State.COLLECTING, State.COLLECTED, State.FOLLOWING,
+                          State.FOLLOWED, State.COLLECTING_REELS):
+            for t in texts:
+                for match in REEL_RE.finditer(t):
+                    sc = match.group(1)
+                    url = f"https://www.instagram.com/reel/{sc}/"
+                    if not is_participant:
+                        await self.notify(
+                            f"⚠️ @{username} أرسل ريل لكنه غير مسجّل — تُجوهل."
+                        )
+                        continue
                     with db() as conn:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO participants"
-                            "(ig_username, ig_user_id, joined_at) VALUES(?,?,?)",
-                            (username, str(user_id),
+                        cur = conn.execute(
+                            "INSERT OR IGNORE INTO reels"
+                            "(shortcode, url, owner_ig, added_at) VALUES(?,?,?,?)",
+                            (sc, url, username,
                              datetime.now(timezone.utc).isoformat())
                         )
-                else:
-                    await self.notify(
-                        f"⚠️ @{username} كتب اسمًا مختلفًا: «{parsed}» — تُجوهل."
-                    )
+                    if cur.rowcount:
+                        await self.notify(f"✅ ريل @{username}: {sc}")
 
-        if self.state in (State.COLLECTING, State.COLLECTING_REELS,
-                          State.FOLLOWED):
-            for match in REEL_RE.finditer(text):
-                sc = match.group(1)
-                url = f"https://www.instagram.com/reel/{sc}/"
-                if not is_participant:
-                    await self.notify(
-                        f"⚠️ @{username} أرسل ريل لكنه غير مسجّل — تُجوهل."
-                    )
-                    continue
-                with db() as conn:
-                    cur = conn.execute(
-                        "INSERT OR IGNORE INTO reels"
-                        "(shortcode, url, owner_ig, added_at) VALUES(?,?,?,?)",
-                        (sc, url, username,
-                         datetime.now(timezone.utc).isoformat())
-                    )
-                if cur.rowcount:
-                    await self.notify(f"✅ ريل @{username}: {sc}")
+
+# ═══════════════════════════════════════════════════════════════
+#  واجهة الأزرار والألوان
+# ═══════════════════════════════════════════════════════════════
+
+def main_menu_keyboard():
+    """لوحة مفاتيح ثابتة للتحكم السريع."""
+    kb = [
+        [KeyboardButton("🚀 بدء الجمع"), KeyboardButton("🛑 إنهاء الجمع")],
+        [KeyboardButton("👥 متابعة + طلب ريلز"), KeyboardButton("🎯 فحص وتقرير")],
+        [KeyboardButton("📊 الحالة"), KeyboardButton("📋 المجموعات")],
+        [KeyboardButton("📄 آخر تقرير"), KeyboardButton("⬅️ رجوع")],
+        [KeyboardButton("🗑️ إعادة تعيين")]
+    ]
+    return ReplyKeyboardMarkup(kb, resize_keyboard=True)
+
+
+def inline_main_menu():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🚀 بدء الجمع", callback_data="act:check", style="success"),
+            InlineKeyboardButton("🛑 إنهاء الجمع", callback_data="act:done", style="danger"),
+        ],
+        [
+            InlineKeyboardButton("👥 متابعة", callback_data="act:tm", style="primary"),
+            InlineKeyboardButton("🎯 فحص", callback_data="act:tm1", style="success"),
+        ],
+        [
+            InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+            InlineKeyboardButton("📋 المجموعات", callback_data="act:threads", style="primary"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+            InlineKeyboardButton("🗑️ إعادة تعيين", callback_data="act:reset", style="danger"),
+        ]
+    ])
+
+
+def after_action_menu(include_back=True):
+    row1 = [
+        InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+        InlineKeyboardButton("📄 آخر تقرير", callback_data="act:report", style="primary"),
+    ]
+    row2 = []
+    if include_back:
+        row2.append(InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"))
+    row2.append(InlineKeyboardButton("🗑️ إعادة تعيين", callback_data="act:reset", style="danger"))
+    return InlineKeyboardMarkup([row1, row2])
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -887,6 +1014,8 @@ pending_login = {}
 
 
 def is_admin(update: Update) -> bool:
+    if update.effective_user is None:
+        return False
     return update.effective_user.id in ADMIN_IDS
 
 
@@ -905,39 +1034,52 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     text = (
         "🤖 Pod Check Server (instagrapi 3.x)\n\n"
-        "التسلسل:\n"
+        "استخدم الأزرار أدناه للتحكم، أو الأوامر:\n"
         "1) /login — تسجيل دخول حساب الفحص\n"
-        "2) أضف الحساب يدويًا لمجموعة إنستغرام\n"
-        "3) /threads — عرض المجموعات\n"
-        "4) /target <اسم أو رابط> — تحديد المجموعة\n"
-        "5) /check — بدء جمع الأسماء\n"
-        "6) /done — إنهاء الجمع يدويًا\n"
-        "7) /tm — متابعتهم + طلب الريلز\n"
-        "8) /tm1 — إعجاب + فحص التعليقات + تقرير\n\n"
-        "أوامر أخرى:\n"
-        "/logout — حذف الجلسة والخروج\n"
-        "/sessionid <cookie> — دخول عبر sessionid (الأكثر استقرارًا)\n"
-        "/report — إعادة إرسال آخر تقرير\n"
-        "/status — الحالة الحالية\n"
-        "/reset — إعادة تعيين"
+        "2) /threads — عرض المجموعات\n"
+        "3) /target <اسم أو رابط> — تحديد المجموعة\n"
+        "4) /check — بدء جمع الأسماء\n"
+        "5) /done — إنهاء الجمع\n"
+        "6) /tm — متابعتهم + طلب الريلز\n"
+        "7) /tm1 — إعجاب + فحص + تقرير\n"
+        "8) /sessionid <cookie> — دخول عبر sessionid\n"
+        "9) /logout — حذف الجلسة\n"
+        "10) /status — الحالة\n"
+        "11) /report — آخر تقرير\n"
+        "12) /reset — إعادة تعيين\n\n"
+        "⬅️ زر الرجوع يعيدك للخطوة السابقة."
     )
-    await update.message.reply_text(text)
+    await update.message.reply_text(
+        text,
+        reply_markup=main_menu_keyboard()
+    )
+    await update.message.reply_text(
+        "اختر إجراءً سريعًا:",
+        reply_markup=inline_main_menu()
+    )
 
 
 async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     ok, msg = await asyncio.to_thread(pod.logout)
-    await update.message.reply_text("✅ " + msg)
+    await update.message.reply_text(
+        "✅ " + msg,
+        reply_markup=after_action_menu()
+    )
 
 
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     pending_login[update.effective_user.id] = {"stage": "username"}
+    kb = InlineKeyboardMarkup([[
+        InlineKeyboardButton("⬅️ إلغاء / رجوع", callback_data="act:back", style="danger")
+    ]])
     await update.message.reply_text(
         "🔐 تسجيل دخول جديد (سيتم حذف الجلسة القديمة).\n"
-        "أرسل اسم المستخدم / البريد / الهاتف:"
+        "أرسل اسم المستخدم / البريد / الهاتف:",
+        reply_markup=kb
     )
 
 
@@ -954,11 +1096,14 @@ async def cmd_sessionid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ok, msg = await asyncio.to_thread(pod.login_sessionid, sid)
     if not ok and msg.startswith("APPROVAL_NEEDED"):
         await update.message.reply_text(
-            "🔔 **تأكيد مطلوب من الهاتف**\n"
+            "🔔 تأكيد مطلوب من الهاتف\n"
             "افتح تطبيق إنستغرام ووافق على تسجيل الدخول، ثم أعد /sessionid."
         )
         return
-    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+    await update.message.reply_text(
+        ("✅ " if ok else "❌ ") + msg,
+        reply_markup=after_action_menu()
+    )
 
 
 async def cmd_threads(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -973,39 +1118,100 @@ async def cmd_threads(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ {err}")
         return
     lines = ["Direct Threads:"]
+    rows = []
     for t in threads:
         title = t["title"] or "(بدون اسم)"
         lines.append(f"• {title} — {len(t['users'])} عضو — id={t['id']}")
+        short = (title[:25] + "…") if len(title) > 25 else title
+        rows.append([
+            InlineKeyboardButton(
+                f"🎯 {short}",
+                callback_data=f"target:{t['id']}",
+                style="primary"
+            )
+        ])
+    rows.append([
+        InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+        InlineKeyboardButton("🗑️ إعادة تعيين", callback_data="act:reset", style="danger"),
+    ])
     text = "\n".join(lines)
-    for i in range(0, len(text), 3800):
-        await update.message.reply_text(text[i:i+3800])
+    await update.message.reply_text(
+        text[:3800],
+        reply_markup=InlineKeyboardMarkup(rows)
+    )
 
 
 async def cmd_target(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     if not context.args:
+        if not pod.ig.is_logged_in():
+            await update.message.reply_text("سجّل الدخول أولاً عبر /login.")
+            return
+        threads, err = await asyncio.to_thread(pod.ig.list_threads, 100)
+        if err:
+            await update.message.reply_text(f"❌ {err}")
+            return
+        lines = ["اكتب: /target <الاسم أو الرابط>\nأو اختر مجموعة من الأزرار:"]
+        rows = []
+        for t in threads:
+            title = t["title"] or "(بدون اسم)"
+            lines.append(f"• {title} — id={t['id']}")
+            short = (title[:25] + "…") if len(title) > 25 else title
+            rows.append([
+                InlineKeyboardButton(
+                    f"🎯 {short}",
+                    callback_data=f"target:{t['id']}",
+                    style="primary"
+                )
+            ])
+        rows.append([
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger")
+        ])
+        txt = "\n".join(lines)
         await update.message.reply_text(
-            "الاستخدام: /target <اسم المجموعة أو رابط>"
+            txt[:3800],
+            reply_markup=InlineKeyboardMarkup(rows)
         )
         return
     arg = " ".join(context.args)
     ok, msg = await asyncio.to_thread(pod.set_target, arg)
-    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+    await update.message.reply_text(
+        ("✅ " if ok else "❌ ") + msg,
+        reply_markup=after_action_menu()
+    )
 
 
 async def cmd_check(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     ok, msg = await pod.start_collection()
-    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🛑 إنهاء الجمع", callback_data="act:done", style="danger"),
+            InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+        ]
+    ]) if ok else after_action_menu()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
 
 
 async def cmd_done(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     ok, msg = await pod.end_collection()
-    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("👥 متابعة + طلب ريلز", callback_data="act:tm", style="success"),
+            InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+        ]
+    ]) if ok else after_action_menu()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
 
 
 async def cmd_tm(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1013,7 +1219,16 @@ async def cmd_tm(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text("⏳ جاري المتابعة...")
     ok, msg = await pod.follow_all()
-    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+    kb = InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("🎯 فحص وتقرير", callback_data="act:tm1", style="success"),
+            InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+        ],
+        [
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+        ]
+    ]) if ok else after_action_menu()
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
 
 
 async def cmd_tm1(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1024,11 +1239,16 @@ async def cmd_tm1(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
     ok, msg = await pod.check_all()
     if not ok:
-        await update.message.reply_text(f"❌ {msg}")
+        await update.message.reply_text(
+            f"❌ {msg}",
+            reply_markup=after_action_menu()
+        )
         return
     kv_set("last_report", msg)
-    for i in range(0, len(msg), 3800):
-        await update.message.reply_text(msg[i:i+3800])
+    parts = [msg[i:i+3800] for i in range(0, len(msg), 3800)]
+    for i, p in enumerate(parts):
+        kb = after_action_menu() if i == len(parts) - 1 else None
+        await update.message.reply_text(p, reply_markup=kb)
 
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1036,10 +1256,15 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     last = kv_get("last_report", "")
     if not last:
-        await update.message.reply_text("لا يوجد تقرير بعد. شغّل /tm1.")
+        await update.message.reply_text(
+            "لا يوجد تقرير بعد. شغّل /tm1.",
+            reply_markup=after_action_menu()
+        )
         return
-    for i in range(0, len(last), 3800):
-        await update.message.reply_text(last[i:i+3800])
+    parts = [last[i:i+3800] for i in range(0, len(last), 3800)]
+    for i, p in enumerate(parts):
+        kb = after_action_menu() if i == len(parts) - 1 else None
+        await update.message.reply_text(p, reply_markup=kb)
 
 
 async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1067,7 +1292,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• متابَعون: {f_count}/{p_count}\n"
         f"• الريلز: {r_count}"
     )
-    await update.message.reply_text(text)
+    await update.message.reply_text(text, reply_markup=after_action_menu())
 
 
 async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1075,23 +1300,45 @@ async def cmd_reset(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     pod.reset()
     pending_login.clear()
-    await update.message.reply_text("✅ تمت إعادة التعيين.")
+    await update.message.reply_text(
+        "✅ تمت إعادة التعيين.",
+        reply_markup=inline_main_menu()
+    )
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     uid = update.effective_user.id
+    text = update.message.text.strip()
+
+    # التعامل مع أزرار الـ ReplyKeyboard
     if uid not in pending_login:
+        mapping = {
+            "🚀 بدء الجمع": cmd_check,
+            "🛑 إنهاء الجمع": cmd_done,
+            "👥 متابعة + طلب ريلز": cmd_tm,
+            "🎯 فحص وتقرير": cmd_tm1,
+            "📊 الحالة": cmd_status,
+            "📋 المجموعات": cmd_threads,
+            "📄 آخر تقرير": cmd_report,
+            "⬅️ رجوع": act_back_cmd,
+            "🗑️ إعادة تعيين": cmd_reset,
+        }
+        if text in mapping:
+            await mapping[text](update, context)
+            return
         return
 
     stage = pending_login[uid]["stage"]
-    text = update.message.text.strip()
 
     if stage == "username":
         pending_login[uid]["username"] = text
         pending_login[uid]["stage"] = "password"
-        await update.message.reply_text("أرسل كلمة المرور:")
+        kb = InlineKeyboardMarkup([[
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger")
+        ]])
+        await update.message.reply_text("أرسل كلمة المرور:", reply_markup=kb)
         return
 
     if stage == "password":
@@ -1102,21 +1349,239 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ok, msg = await asyncio.to_thread(pod.login, username, password, True)
         if not ok and msg.startswith("APPROVAL_NEEDED"):
             await update.message.reply_text(
-                "🔔 **تأكيد مطلوب من الهاتف**\n"
+                "🔔 تأكيد مطلوب من الهاتف\n"
                 "افتح تطبيق إنستغرام على هاتفك، وسترى رسالة "
                 "'هل كان هذا أنت؟'، اضغط 'نعم هذا أنا'.\n"
                 "بعد الموافقة، أعد إرسال /login."
             )
             return
-        await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+        await update.message.reply_text(
+            ("✅ " if ok else "❌ ") + msg,
+            reply_markup=after_action_menu()
+        )
         if ok:
             await update.message.reply_text(
                 f"📌 تم الدخول إلى @{pod.ig.me_username}\n\n"
                 "الخطوة التالية:\n"
                 "1) أضف هذا الحساب يدويًا إلى مجموعة إنستغرام.\n"
-                "2) ثم أرسل /threads لعرض المجموعات.\n"
-                "3) ثم /target <اسم المجموعة أو رابطها>."
+                "2) ثم اضغط 📋 المجموعات.\n"
+                "3) ثم اختر المجموعة بالزر.",
+                reply_markup=inline_main_menu()
             )
+
+
+async def act_back_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    uid = update.effective_user.id
+    # إن كان المستخدم في منتصف تسجيل الدخول، الرجوع يلغي العملية
+    if uid in pending_login:
+        stage = pending_login[uid]["stage"]
+        if stage == "password":
+            pending_login[uid]["stage"] = "username"
+            await update.message.reply_text(
+                "⬅️ تم الرجوع إلى إدخال اسم المستخدم:",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("⬅️ إلغاء", callback_data="act:back", style="danger")
+                ]])
+            )
+            return
+        else:
+            del pending_login[uid]
+            await update.message.reply_text(
+                "✅ تم إلغاء عملية تسجيل الدخول.",
+                reply_markup=inline_main_menu()
+            )
+            return
+    ok, msg = await pod.go_back()
+    await update.message.reply_text(
+        ("✅ " if ok else "❌ ") + msg,
+        reply_markup=inline_main_menu()
+    )
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update):
+        await query.answer("غير مصرح.", show_alert=True)
+        return
+    await query.answer()
+    data = query.data or ""
+
+    if data == "act:check":
+        ok, msg = await pod.start_collection()
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🛑 إنهاء الجمع", callback_data="act:done", style="danger"),
+                InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+            ]
+        ]) if ok else after_action_menu()
+        await query.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
+        return
+
+    if data == "act:done":
+        ok, msg = await pod.end_collection()
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("👥 متابعة + طلب ريلز", callback_data="act:tm", style="success"),
+                InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+            ]
+        ]) if ok else after_action_menu()
+        await query.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
+        return
+
+    if data == "act:tm":
+        await query.message.reply_text("⏳ جاري المتابعة...")
+        ok, msg = await pod.follow_all()
+        kb = InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("🎯 فحص وتقرير", callback_data="act:tm1", style="success"),
+                InlineKeyboardButton("📊 الحالة", callback_data="act:status", style="primary"),
+            ],
+            [
+                InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+            ]
+        ]) if ok else after_action_menu()
+        await query.message.reply_text(("✅ " if ok else "❌ ") + msg, reply_markup=kb)
+        return
+
+    if data == "act:tm1":
+        await query.message.reply_text(
+            "⏳ فحص قيد التنفيذ... قد يستغرق دقائق حسب حجم المجموعة."
+        )
+        ok, msg = await pod.check_all()
+        if not ok:
+            await query.message.reply_text(
+                f"❌ {msg}",
+                reply_markup=after_action_menu()
+            )
+            return
+        kv_set("last_report", msg)
+        parts = [msg[i:i+3800] for i in range(0, len(msg), 3800)]
+        for i, p in enumerate(parts):
+            kb = after_action_menu() if i == len(parts) - 1 else None
+            await query.message.reply_text(p, reply_markup=kb)
+        return
+
+    if data == "act:status":
+        with db() as conn:
+            p_count = conn.execute("SELECT COUNT(*) c FROM participants").fetchone()["c"]
+            r_count = conn.execute("SELECT COUNT(*) c FROM reels").fetchone()["c"]
+            f_count = conn.execute(
+                "SELECT COUNT(*) c FROM participants WHERE followed=1"
+            ).fetchone()["c"]
+        ig_user = kv_get("ig_username", "") or pod.ig.me_username or "—"
+        text = (
+            "📊 الحالة الحالية\n"
+            f"• state: {pod.state}\n"
+            f"• logged_in: {pod.ig.is_logged_in()}\n"
+            f"• الحساب المسجل: @{ig_user}\n"
+            f"• target: {pod.target_thread_title or '—'} (id={pod.target_thread_id})\n"
+            f"• المشاركون: {p_count}\n"
+            f"• متابَعون: {f_count}/{p_count}\n"
+            f"• الريلز: {r_count}"
+        )
+        await query.message.reply_text(text, reply_markup=after_action_menu())
+        return
+
+    if data == "act:threads":
+        if not pod.ig.is_logged_in():
+            await query.message.reply_text("سجّل الدخول أولاً عبر /login.")
+            return
+        threads, err = await asyncio.to_thread(pod.ig.list_threads, 100)
+        if err:
+            await query.message.reply_text(f"❌ {err}")
+            return
+        lines = ["Direct Threads:"]
+        rows = []
+        for t in threads:
+            title = t["title"] or "(بدون اسم)"
+            lines.append(f"• {title} — {len(t['users'])} عضو — id={t['id']}")
+            short = (title[:25] + "…") if len(title) > 25 else title
+            rows.append([
+                InlineKeyboardButton(
+                    f"🎯 {short}",
+                    callback_data=f"target:{t['id']}",
+                    style="primary"
+                )
+            ])
+        rows.append([
+            InlineKeyboardButton("⬅️ رجوع", callback_data="act:back", style="danger"),
+        ])
+        await query.message.reply_text(
+            "\n".join(lines)[:3800],
+            reply_markup=InlineKeyboardMarkup(rows)
+        )
+        return
+
+    if data == "act:report":
+        last = kv_get("last_report", "")
+        if not last:
+            await query.message.reply_text(
+                "لا يوجد تقرير بعد. شغّل 🎯 فحص.",
+                reply_markup=after_action_menu()
+            )
+            return
+        parts = [last[i:i+3800] for i in range(0, len(last), 3800)]
+        for i, p in enumerate(parts):
+            kb = after_action_menu() if i == len(parts) - 1 else None
+            await query.message.reply_text(p, reply_markup=kb)
+        return
+
+    if data == "act:back":
+        uid = update.effective_user.id
+        if uid in pending_login:
+            stage = pending_login[uid]["stage"]
+            if stage == "password":
+                pending_login[uid]["stage"] = "username"
+                await query.message.reply_text(
+                    "⬅️ تم الرجوع إلى إدخال اسم المستخدم.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("⬅️ إلغاء", callback_data="act:back", style="danger")
+                    ]])
+                )
+                return
+            else:
+                del pending_login[uid]
+                await query.message.reply_text(
+                    "✅ تم إلغاء تسجيل الدخول.",
+                    reply_markup=inline_main_menu()
+                )
+                return
+        ok, msg = await pod.go_back()
+        await query.message.reply_text(
+            ("✅ " if ok else "❌ ") + msg,
+            reply_markup=inline_main_menu()
+        )
+        return
+
+    if data == "act:reset":
+        pod.reset()
+        pending_login.clear()
+        await query.message.reply_text(
+            "✅ تمت إعادة التعيين.",
+            reply_markup=inline_main_menu()
+        )
+        return
+
+    if data.startswith("target:"):
+        tid = data.split(":", 1)[1]
+        ok, msg = await asyncio.to_thread(pod.set_target, tid)
+        await query.message.reply_text(
+            ("✅ " if ok else "❌ ") + msg,
+            reply_markup=after_action_menu()
+        )
+        return
+
+
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
+    logger.error("Handler error", exc_info=context.error)
 
 
 async def _post_init(_application):
@@ -1141,6 +1606,7 @@ def main():
         .post_init(_post_init)
         .build()
     )
+    _app.add_error_handler(on_error)
     _app.add_handler(CommandHandler("start", cmd_start))
     _app.add_handler(CommandHandler("help", cmd_start))
     _app.add_handler(CommandHandler("login", cmd_login))
@@ -1155,11 +1621,12 @@ def main():
     _app.add_handler(CommandHandler("report", cmd_report))
     _app.add_handler(CommandHandler("status", cmd_status))
     _app.add_handler(CommandHandler("reset", cmd_reset))
+    _app.add_handler(CallbackQueryHandler(on_callback))
     _app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
-    print("✅ Bot server running (instagrapi 3.x)...")
-    _app.run_polling()
+    print("✅ Bot server running (instagrapi 3.x) with Buttons & Back")
+    _app.run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":
