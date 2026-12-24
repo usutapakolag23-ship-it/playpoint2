@@ -5,7 +5,6 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# تثبيت git (مطلوب لتثبيت الحزم من GitHub) بالإضافة لمكتبات النظام
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     gcc \
