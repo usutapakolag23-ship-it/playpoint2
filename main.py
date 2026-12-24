@@ -1,6 +1,5 @@
-# ============================================================
-#  Pod Check Server — ملف واحد
-#  التشغيل:  python main.py
+here# ============================================================
+#  Pod Check Server — نسخة محدّثة ومستقرة (force login + logout)
 # ============================================================
 
 import asyncio
@@ -12,6 +11,7 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from urllib.parse import unquote
 
 from instagrapi import Client
 from instagrapi.exceptions import (
@@ -26,21 +26,19 @@ from telegram.ext import (
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🔑 الإعدادات الأساسية — تُقرأ من متغيرات البيئة على Railway
+#  🔑 الإعدادات (تُقرأ من Railway Variables)
 # ═══════════════════════════════════════════════════════════════
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "123456:ABC-DEF...")
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8550284198:AAH3Y9mq8y5_ODzR-QMpCTACnbaSNP-xOSo")
 ADMIN_IDS = [
-    int(x) for x in os.getenv("ADMIN_IDS", "111111111").split(",")
+    int(x) for x in os.getenv("ADMIN_IDS", "8671782983").split(",")
     if x.strip()
 ]
 
-# ═══════════════════════════════════════════════════════════════
-#  ⚙️ إعدادات أخرى
-# ═══════════════════════════════════════════════════════════════
-
 DB_PATH = os.getenv("DB_PATH", "/data/pod.db")
 SESSION_FILE = os.getenv("SESSION_FILE", "/data/ig_session.json")
+
+IG_PROXY = os.getenv("IG_PROXY", "").strip()
 
 COLLECTION_INACTIVITY_MINUTES = int(os.getenv("COLLECTION_INACTIVITY_MINUTES", "0"))
 POLL_INTERVAL = int(os.getenv("POLL_INTERVAL", "15"))
@@ -53,7 +51,7 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🗄️ قاعدة البيانات (SQLite)
+#  🗄️ قاعدة البيانات
 # ═══════════════════════════════════════════════════════════════
 
 @contextmanager
@@ -72,7 +70,6 @@ def db():
 
 
 def db_init():
-    # تأكد من وجود مجلد البيانات
     os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
     with db() as conn:
         conn.executescript("""
@@ -111,7 +108,7 @@ def kv_set(k, v):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  📸 غلاف إنستغرام (instagrapi)
+#  📸 غلاف إنستغرام
 # ═══════════════════════════════════════════════════════════════
 
 def _new_client():
@@ -123,7 +120,75 @@ def _new_client():
 class IGClient:
     def __init__(self):
         self.client = _new_client()
+        self._apply_device()
         self.logged_in = False
+        self.me_username = None
+
+    def _apply_device(self):
+        try:
+            self.client.set_device({
+                "app_version": "410.0.0.0.96",
+                "android_version": 33,
+                "android_release": "13",
+                "dpi": "480dpi",
+                "resolution": "1080x2400",
+                "manufacturer": "Xiaomi",
+                "device": "surya",
+                "model": "M2007J20CG",
+                "cpu": "qcom",
+            })
+            self.client.set_user_agent(
+                "Instagram 410.0.0.0.96 Android (33/13; 480dpi; 1080x2400; "
+                "xiaomi; M2007J20CG; surya; qcom; en_US; 641123490)"
+            )
+            self.client.set_locale("en_US")
+            self.client.set_country("US")
+            self.client.set_timezone_offset(0)
+            if IG_PROXY:
+                self.client.set_proxy(IG_PROXY)
+        except Exception as e:
+            print(f"[IG] device settings warning: {e}")
+
+    def _friendly_error(self, e):
+        msg = str(e)
+        low = msg.lower()
+        if "expecting value" in low or "jsondecode" in low:
+            return (
+                "إنستغرام رفض الطلب (استجابة فارغة/غير JSON).\n"
+                "الأسباب: 1) sessionid منتهي أو محروق. "
+                "2) IP سيرفر Railway محظور مؤقتاً. "
+                "3) تحتاج بروكسي سكني IG_PROXY.\n"
+                "الحل: استخدم /login بالاسم وكلمة المرور، أو أضف IG_PROXY."
+            )
+        if "challenge" in low:
+            return "إنستغرام يطلب تحقق (Challenge). افتح تطبيق إنستغرام على الهاتف ووافق ثم أعد /login."
+        if "two-factor" in low or "2fa" in low:
+            return "الحساب يتطلب 2FA. عطّلها مؤقتاً أو استخدم /sessionid."
+        if "login_required" in low or "login required" in low:
+            return "انتهت صلاحية الجلسة. أعد تسجيل الدخول عبر /login."
+        if "please wait" in low:
+            return "إنستغرام يطلب الانتظار (تقييد مؤقت). انتظر 5–15 دقيقة."
+        return f"فشل: {msg}"
+
+    # ---------- الجلسة ----------
+    def logout(self):
+        """خروج كامل وحذف الجلسة المحفوظة."""
+        try:
+            if self.logged_in and self.client:
+                try:
+                    self.client.logout()
+                except Exception:
+                    pass
+        finally:
+            self.logged_in = False
+            self.me_username = None
+            self.client = _new_client()
+            self._apply_device()
+            if os.path.exists(SESSION_FILE):
+                try:
+                    os.remove(SESSION_FILE)
+                except Exception:
+                    pass
 
     def _load_session(self):
         if not os.path.exists(SESSION_FILE):
@@ -131,13 +196,15 @@ class IGClient:
         try:
             with open(SESSION_FILE) as f:
                 data = json.load(f)
+            self.client = _new_client()
             self.client.set_settings(data)
+            self._apply_device()
             try:
-                self.client.account_info()
+                info = self.client.account_info()
+                self.me_username = info.username
                 self.logged_in = True
                 return True
             except Exception:
-                self.client = _new_client()
                 return False
         except Exception:
             return False
@@ -147,35 +214,56 @@ class IGClient:
         with open(SESSION_FILE, "w") as f:
             json.dump(self.client.get_settings(), f)
 
-    def login(self, username, password):
-        if self._load_session():
-            return True, "تم تحميل جلسة سابقة بنجاح."
+    def login(self, username, password, force=False):
+        if force:
+            self.logout()
+        elif self._load_session():
+            return True, f"تم تحميل جلسة سابقة: @{self.me_username}"
         try:
+            self.client = _new_client()
+            self._apply_device()
             self.client.login(username, password)
+            info = self.client.account_info()
+            self.me_username = info.username
             self._save_session()
             self.logged_in = True
-            return True, "تم تسجيل الدخول بنجاح."
+            return True, f"تم تسجيل الدخول بنجاح إلى @{info.username}"
         except TwoFactorRequired:
-            return False, "الحساب يتطلب 2FA. عطّلها أو استخدم /sessionid."
+            return False, "الحساب يتطلب 2FA. عطّلها مؤقتاً أو استخدم /sessionid."
         except ChallengeRequired:
-            return False, "إنستغرام يطلب تحقق. وافق من هاتفك ثم أعد المحاولة."
+            return False, "إنستغرام يطلب تحقق. وافق من هاتفك ثم أعد /login."
         except Exception as e:
-            return False, f"فشل الدخول: {e}"
+            return False, self._friendly_error(e)
 
-    def login_sessionid(self, sessionid):
-        try:
-            self.client.login_by_sessionid(sessionid)
-            self._save_session()
-            self.logged_in = True
-            return True, "تم تسجيل الدخول عبر sessionid."
-        except Exception as e:
-            return False, f"فشل: {e}"
+    def login_sessionid(self, sessionid, force=True):
+        if force:
+            self.logout()
+        raw = sessionid.strip().strip('"').strip("'")
+        candidates = [raw]
+        decoded = unquote(raw)
+        if decoded != raw:
+            candidates.append(decoded)
+        last_err = None
+        for sid in candidates:
+            try:
+                self.client = _new_client()
+                self._apply_device()
+                self.client.login_by_sessionid(sid)
+                info = self.client.account_info()
+                self.me_username = info.username
+                self._save_session()
+                self.logged_in = True
+                return True, f"تم الدخول عبر sessionid إلى @{info.username}"
+            except Exception as e:
+                last_err = e
+        return False, self._friendly_error(last_err) if last_err else "فشل غير معروف."
 
     def is_logged_in(self):
         if not self.logged_in:
             self._load_session()
         return self.logged_in
 
+    # ---------- Direct Threads ----------
     def list_threads(self, amount=50):
         try:
             threads = self.client.direct_threads(amount=amount)
@@ -183,7 +271,7 @@ class IGClient:
             self.logged_in = False
             return None, "انتهت صلاحية الجلسة."
         except Exception as e:
-            return None, f"خطأ: {e}"
+            return None, self._friendly_error(e)
         out = []
         for t in threads:
             try:
@@ -211,7 +299,7 @@ class IGClient:
             self.client.direct_send(text, thread_ids=[thread_id])
             return True, None
         except Exception as e:
-            return False, str(e)
+            return False, self._friendly_error(e)
 
     def get_thread_messages(self, thread_id, amount=30):
         try:
@@ -221,39 +309,41 @@ class IGClient:
             self.logged_in = False
             return None, "انتهت صلاحية الجلسة."
         except Exception as e:
-            return None, str(e)
+            return None, self._friendly_error(e)
 
+    # ---------- Users / Follow ----------
     def user_id_from_username(self, username):
         try:
             return self.client.user_id_from_username(username), None
         except Exception as e:
-            return None, str(e)
+            return None, self._friendly_error(e)
 
     def username_from_user_id(self, user_id):
         try:
             return self.client.username_from_user_id(user_id), None
         except Exception as e:
-            return None, str(e)
+            return None, self._friendly_error(e)
 
     def follow_user(self, user_id):
         try:
             self.client.user_follow(user_id)
             return True, None
         except Exception as e:
-            return False, str(e)
+            return False, self._friendly_error(e)
 
+    # ---------- Media ----------
     def media_pk_from_url(self, url):
         try:
             return self.client.media_pk_from_url(url), None
         except Exception as e:
-            return None, str(e)
+            return None, self._friendly_error(e)
 
     def like_media(self, media_pk):
         try:
             self.client.media_like(media_pk)
             return True, None
         except Exception as e:
-            return False, str(e)
+            return False, self._friendly_error(e)
 
     def get_comments(self, media_pk):
         try:
@@ -262,11 +352,11 @@ class IGClient:
             self.logged_in = False
             return None, "انتهت صلاحية الجلسة."
         except PleaseWaitFewMinutes:
-            return None, "تم تقييد الطلبات."
+            return None, "تم تقييد الطلبات، انتظر دقيقة."
         except MediaNotFound:
             return None, "الريل غير موجود."
         except Exception as e:
-            return None, str(e)
+            return None, self._friendly_error(e)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -295,14 +385,22 @@ class State:
 
 async def retry_async(fn, *args, retries=None, label="op", **kwargs):
     n = retries if retries is not None else MAX_RETRIES
+    last_err = None
     for i in range(n):
         try:
-            return await asyncio.to_thread(fn, *args, **kwargs), None
+            res = await asyncio.to_thread(fn, *args, **kwargs)
+            if isinstance(res, tuple) and len(res) == 2:
+                value, err = res
+                if not err:
+                    return value, None
+                last_err = f"{label}: {err}"
+            else:
+                return res, None
         except Exception as e:
-            if i == n - 1:
-                return None, f"{label}: {e}"
-            await asyncio.sleep(min(30, (i + 1) * 5))
-    return None, f"{label}: فشل"
+            last_err = f"{label}: {e}"
+        if i < n - 1:
+            await asyncio.sleep(min(20, (i + 1) * 4))
+    return None, last_err or f"{label}: فشل"
 
 
 class PodManager:
@@ -322,7 +420,8 @@ class PodManager:
 
     def reset(self):
         self._stop_poll()
-        self.ig = IGClient()
+        self.ig.logout()
+        kv_set("ig_username", "")
         self.target_thread_id = None
         self.target_thread_title = None
         self._seen_ids = set()
@@ -334,22 +433,33 @@ class PodManager:
 
     def load_session_if_exists(self):
         if self.ig._load_session():
+            kv_set("ig_username", self.ig.me_username or "")
             if self.state == State.IDLE:
                 self.set_state(State.LOGGED_IN)
             return True
         return False
 
-    def login(self, username, password):
-        ok, msg = self.ig.login(username, password)
+    def login(self, username, password, force=True):
+        ok, msg = self.ig.login(username, password, force=force)
         if ok:
             self.set_state(State.LOGGED_IN)
+            kv_set("ig_username", self.ig.me_username or "")
         return ok, msg
 
     def login_sessionid(self, sid):
-        ok, msg = self.ig.login_sessionid(sid)
+        ok, msg = self.ig.login_sessionid(sid, force=True)
         if ok:
             self.set_state(State.LOGGED_IN)
+            kv_set("ig_username", self.ig.me_username or "")
         return ok, msg
+
+    def logout(self):
+        self._stop_poll()
+        self.ig.logout()
+        kv_set("ig_username", "")
+        if self.state in (State.LOGGED_IN, State.TARGET_SET):
+            self.set_state(State.IDLE)
+        return True, "تم تسجيل الخروج وحذف الجلسة."
 
     def set_target(self, arg):
         if not self.ig.is_logged_in():
@@ -770,7 +880,7 @@ async def notify(text: str):
         return
     for admin_id in ADMIN_IDS:
         try:
-            await _app.bot.send_message(admin_id, text, parse_mode="HTML")
+            await _app.bot.send_message(admin_id, text)
         except Exception as e:
             logger.warning(f"notify failed: {e}")
 
@@ -781,7 +891,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "🤖 Pod Check Server\n\n"
         "التسلسل:\n"
-        "1) /login — تسجيل دخول حساب الفحص\n"
+        "1) /login — تسجيل دخول حساب الفحص (يجبر دخول جديد)\n"
         "2) أضف الحساب يدويًا لمجموعة إنستغرام\n"
         "3) /threads — عرض المجموعات\n"
         "4) /target <اسم أو رابط> — تحديد المجموعة\n"
@@ -790,6 +900,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "7) /tm — متابعتهم + طلب الريلز\n"
         "8) /tm1 — إعجاب + فحص التعليقات + تقرير\n\n"
         "أوامر أخرى:\n"
+        "/logout — حذف الجلسة والخروج\n"
         "/sessionid <cookie> — دخول عبر sessionid\n"
         "/report — إعادة إرسال آخر تقرير\n"
         "/status — الحالة الحالية\n"
@@ -798,18 +909,30 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text)
 
 
+async def cmd_logout(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_admin(update):
+        return
+    ok, msg = await asyncio.to_thread(pod.logout)
+    await update.message.reply_text("✅ " + msg)
+
+
 async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     pending_login[update.effective_user.id] = {"stage": "username"}
-    await update.message.reply_text("أرسل اسم المستخدم / البريد / الهاتف:")
+    await update.message.reply_text(
+        "🔐 تسجيل دخول جديد (سيتم حذف الجلسة القديمة).\n"
+        "أرسل اسم المستخدم / البريد / الهاتف:"
+    )
 
 
 async def cmd_sessionid(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not is_admin(update):
         return
     if not context.args:
-        await update.message.reply_text("الاستخدام: /sessionid <cookie>")
+        await update.message.reply_text(
+            "الاستخدام: /sessionid <قيمة_sessionid_فقط>"
+        )
         return
     sid = " ".join(context.args)
     await update.message.reply_text("⏳ جاري الدخول...")
@@ -911,10 +1034,12 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f_count = conn.execute(
             "SELECT COUNT(*) c FROM participants WHERE followed=1"
         ).fetchone()["c"]
+    ig_user = kv_get("ig_username", "") or pod.ig.me_username or "—"
     text = (
         "📊 الحالة الحالية\n"
         f"• state: {pod.state}\n"
-        f"• logged_in: {pod.ig.logged_in}\n"
+        f"• logged_in: {pod.ig.is_logged_in()}\n"
+        f"• الحساب المسجل: @{ig_user}\n"
         f"• target: {pod.target_thread_title or '—'} "
         f"(id={pod.target_thread_id})\n"
         f"• المشاركون: {p_count}\n"
@@ -952,22 +1077,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         username = pending_login[uid]["username"]
         password = text
         del pending_login[uid]
-        await update.message.reply_text("⏳ جاري تسجيل الدخول...")
-        ok, msg = await asyncio.to_thread(pod.login, username, password)
+        await update.message.reply_text("⏳ جاري تسجيل الدخول (دخول جديد)...")
+        ok, msg = await asyncio.to_thread(pod.login, username, password, True)
         await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
         if ok:
             await update.message.reply_text(
-                "📌 الخطوة التالية:\n"
+                f"📌 تم الدخول إلى @{pod.ig.me_username}\n\n"
+                "الخطوة التالية:\n"
                 "1) أضف هذا الحساب يدويًا إلى مجموعة إنستغرام.\n"
                 "2) ثم أرسل /threads لعرض المجموعات.\n"
-                "3) ثم /target <اسم المجموعة أو رابطها>."
+                "3) ثم /target <اسم المجموعة أو رابطها>.\n\n"
+                "ملاحظة: الدخول عبر /login يُنشئ جهاز Android جديدًا يظهر في "
+                "«تسجيلات الدخول النشطة» داخل إنستغرام."
             )
 
 
 async def _post_init(_application):
     global pod
     if pod.load_session_if_exists():
-        logger.info("Session loaded.")
+        logger.info(f"Session loaded: @{pod.ig.me_username}")
     if pod.state == State.COLLECTING:
         pod._start_poll()
         logger.info("Resumed collection.")
@@ -989,6 +1117,7 @@ def main():
     _app.add_handler(CommandHandler("start", cmd_start))
     _app.add_handler(CommandHandler("help", cmd_start))
     _app.add_handler(CommandHandler("login", cmd_login))
+    _app.add_handler(CommandHandler("logout", cmd_logout))
     _app.add_handler(CommandHandler("sessionid", cmd_sessionid))
     _app.add_handler(CommandHandler("threads", cmd_threads))
     _app.add_handler(CommandHandler("target", cmd_target))
@@ -1006,5 +1135,4 @@ def main():
     _app.run_polling()
 
 
-if __name__ == "__main__":
-    main()
+if __name__ =
