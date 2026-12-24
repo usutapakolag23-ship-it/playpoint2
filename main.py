@@ -1,7 +1,3 @@
-here# ============================================================
-#  Pod Check Server — نسخة محدّثة ومستقرة (force login + logout)
-# ============================================================
-
 import asyncio
 import json
 import logging
@@ -26,7 +22,7 @@ from telegram.ext import (
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🔑 الإعدادات (تُقرأ من Railway Variables)
+#  الإعدادات (تُقرأ من Railway Variables)
 # ═══════════════════════════════════════════════════════════════
 
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN", "8550284198:AAH3Y9mq8y5_ODzR-QMpCTACnbaSNP-xOSo")
@@ -51,7 +47,7 @@ MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🗄️ قاعدة البيانات
+#  قاعدة البيانات
 # ═══════════════════════════════════════════════════════════════
 
 @contextmanager
@@ -108,7 +104,7 @@ def kv_set(k, v):
 
 
 # ═══════════════════════════════════════════════════════════════
-#  📸 غلاف إنستغرام
+#  غلاف إنستغرام
 # ═══════════════════════════════════════════════════════════════
 
 def _new_client():
@@ -172,7 +168,6 @@ class IGClient:
 
     # ---------- الجلسة ----------
     def logout(self):
-        """خروج كامل وحذف الجلسة المحفوظة."""
         try:
             if self.logged_in and self.client:
                 try:
@@ -360,7 +355,7 @@ class IGClient:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🎯 منطق الـ Pod
+#  منطق الـ Pod
 # ═══════════════════════════════════════════════════════════════
 
 USERNAME_RE = re.compile(r"^@?([A-Za-z0-9._]{1,30})$")
@@ -806,11 +801,10 @@ class PodManager:
         )
         if not username:
             return
-        try:
-            if username.lower() == self.ig.client.username.lower():
-                return
-        except Exception:
-            pass
+
+        me = (self.ig.me_username or "").lower()
+        if me and username.lower() == me:
+            return
 
         with db() as conn:
             is_participant = conn.execute(
@@ -857,7 +851,7 @@ class PodManager:
 
 
 # ═══════════════════════════════════════════════════════════════
-#  🤖 بوت تيليجرام
+#  بوت تيليجرام
 # ═══════════════════════════════════════════════════════════════
 
 logging.basicConfig(
@@ -1135,4 +1129,5 @@ def main():
     _app.run_polling()
 
 
-if __name__ =
+if __name__ == "__main__":
+    main()
