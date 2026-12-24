@@ -1,0 +1,19 @@
+{
+  "saved_at": "",
+  "admins": [],
+  "telegram_users": {},
+  "accounts": [],
+  "active_account_id": null,
+  "targets": [],
+  "active_target": {
+    "thread_id": null,
+    "title": ""
+  },
+  "state": "idle",
+  "state_history": [],
+  "participants": [],
+  "reels": [],
+  "seen": {},
+  "last_report": "",
+  "ig_username": ""
+}
