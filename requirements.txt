@@ -1,4 +1,4 @@
-herepython-telegram-bot==20.7
-instagrapi @ git+https://github.com/subzeroid/instagrapi.git@master
-Pillow>=10.0.0
+python-telegram-bot==20.7
+instagrapi>=3.2.0
+Pillow>=13.0.0
 pydantic>=2.0.0
