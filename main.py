@@ -5512,5 +5512,481 @@ def main():
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
+
+# ═══════════════════════════════════════════════════════════════
+# 🔧 PATCHED_v1 — Username Preservation + Manual Message Feature
+# ═══════════════════════════════════════════════════════════════
+# NOTE: This block overrides earlier definitions (last def wins).
+# Appended automatically — do NOT edit manually.
+
+# ───────────────────────────────────────────────────────────────
+# 1) إصلاح دالة استخراج اسم مستخدم واحد (يحفظ _ و . والحالة)
+# ───────────────────────────────────────────────────────────────
+def _extract_username_preserved(text):
+    """🔒 يحافظ على _ و . والحالة كما هي تماماً."""
+    if not text:
+        return None
+    text = str(text).strip()
+    if not text:
+        return None
+    m = _USERNAME_EXTRACT_RE.search(text)
+    if not m:
+        return None
+    # احذف النقاط اللاحقة فقط (نهاية الجملة) — لا تلمس _ أبداً
+    uname = m.group(1).rstrip('.')
+    if not uname or len(uname) < 2:
+        return None
+    if not re.match(r"^[A-Za-z0-9._]+$", uname):
+        return None
+    return uname  # 🔒 preserved exactly
+
+
+# ───────────────────────────────────────────────────────────────
+# 2) إصلاح دالة استخراج أسماء متعددة من نص
+# ───────────────────────────────────────────────────────────────
+def _extract_usernames_from_text(text):
+    """🔒 يدعم @usernames متعددة ويحافظ على _ و . والحالة تماماً."""
+    out, seen = [], set()
+    if not text:
+        return out
+
+    # المرحلة 1: @username في أي مكان في النص
+    for m in _USERNAME_EXTRACT_RE.finditer(text):
+        uname = m.group(1).rstrip('.')
+        if not uname or len(uname) < 2:
+            continue
+        if not re.match(r"^[A-Za-z0-9._]+$", uname):
+            continue
+        low = uname.lower()
+        if low in ("http", "https", "www", "com", "instagram"):
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        out.append(uname)
+
+    # المرحلة 2: إذا لا يوجد @ — اقرأ كل سطر (سطر = اسم)
+    if not out:
+        for line in text.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            # إزالة الترقيم والبوليـت
+            line = re.sub(r"^\s*\d+\s*[\.\)\-:]\s*", "", line).strip()
+            line = re.sub(r"^\s*[\-\*•–—]\s*", "", line).strip()
+            if not line:
+                continue
+            m_at = _USERNAME_EXTRACT_RE.search(line)
+            if m_at:
+                token = m_at.group(1).rstrip('.')
+            else:
+                token = re.split(r'[\s,;]+', line)[0]
+                token = token.lstrip("@").rstrip(".,;:!?")
+            if not token or len(token) < 2:
+                continue
+            if not re.match(r"^[A-Za-z0-9._]+$", token):
+                continue
+            low = token.lower()
+            if low in ("http", "https", "www", "com", "instagram"):
+                continue
+            if low in seen:
+                continue
+            seen.add(low)
+            out.append(token)
+
+    return out
+
+
+# ───────────────────────────────────────────────────────────────
+# 3) Override IGClient methods
+# ───────────────────────────────────────────────────────────────
+def _patched_add_participant_manual(self, raw_username, user_id=""):
+    """🔒 preserves _ and . exactly."""
+    cleaned = str(raw_username or "").strip()
+    if cleaned.startswith("@"):
+        cleaned = cleaned[1:]
+    cleaned = cleaned.rstrip(",:;!?")
+    if not cleaned:
+        return False, "اسم المستخدم فارغ."
+    m = USERNAME_RE.match(cleaned)
+    if not m:
+        return False, f"اسم المستخدم غير صالح: @{raw_username}"
+    uname = m.group(1)  # 🔒 preserved exactly
+    key = uname.lower()
+    with self._mem_lock:
+        if user_id:
+            uid_str = str(user_id)
+            for existing_key, existing in self._parts.items():
+                if (str(existing.get("ig_user_id") or "") == uid_str
+                        and existing_key != key):
+                    old_name = existing.get("ig_username") or existing_key
+                    return True, f"ℹ️ @{uname} موجود مسبقاً باسم @{old_name}"
+        if key in self._parts:
+            if user_id and not self._parts[key].get("ig_user_id"):
+                self._parts[key]["ig_user_id"] = str(user_id)
+                mark_dirty()
+            return True, f"ℹ️ المشارك @{uname} موجود مسبقاً."
+        self._parts[key] = {
+            "ig_username": uname,
+            "ig_user_id": str(user_id or ""),
+            "joined_at": datetime.now(timezone.utc).isoformat(),
+            "followed": 0,
+        }
+        if user_id:
+            self._uid_cache[str(user_id)] = uname
+    mark_dirty()
+    return True, f"✅ تم إضافة @{uname}"
+
+
+def _patched_add_participants_bulk(self, usernames):
+    """🔒 preserves ALL names, exact characters."""
+    added, skipped = [], []
+    with self._mem_lock:
+        for u in usernames:
+            clean = str(u or "").strip()
+            if clean.startswith("@"):
+                clean = clean[1:]
+            if not clean:
+                continue
+            if not USERNAME_RE.match(clean):
+                continue
+            key = clean.lower()
+            if key in self._parts:
+                skipped.append(clean)
+                continue
+            self._parts[key] = {
+                "ig_username": clean,
+                "ig_user_id": "",
+                "joined_at": datetime.now(timezone.utc).isoformat(),
+                "followed": 0,
+            }
+            added.append(clean)
+    if added:
+        mark_dirty()
+    return added, skipped
+
+
+def _patched_reconcile(self, silent=False):
+    """🔒 no-op — never rename participants."""
+    return 0, []
+
+
+def _patched_send_to_user_by_username(self, username, text):
+    """🔒 إرسال رسالة مباشرة لمستخدم عبر اسمه."""
+    with self._lock:
+        try:
+            uname = str(username or "").strip().lstrip("@")
+            if not uname:
+                return False, "اسم المستخدم فارغ."
+            try:
+                uid = self.client.user_id_from_username(uname)
+            except Exception as e:
+                return False, f"❌ لم أجد المستخدم @{uname}: {self._friendly_error(e)}"
+            if not uid:
+                return False, f"❌ لم أجد المستخدم @{uname}"
+            try:
+                time.sleep(0.8)
+                msg = self.client.direct_send(text, user_ids=[str(uid)])
+            except Exception as e:
+                return False, f"❌ فشل الإرسال: {self._friendly_error(e)}"
+            mid = ""
+            try:
+                mid = str(getattr(msg, 'id', None) or '')
+            except Exception:
+                pass
+            self.last_sent_msg_id = mid
+            return True, None
+        except Exception as e:
+            return False, self._friendly_error(e)
+
+
+# Apply class patches
+try:
+    IGClient.add_participant_manual = _patched_add_participant_manual
+    IGClient.add_participants_bulk = _patched_add_participants_bulk
+    IGClient._reconcile_participants_with_reels = _patched_reconcile
+    IGClient.send_to_user_by_username = _patched_send_to_user_by_username
+    print("[patch] IGClient methods patched ✅")
+except Exception as _e:
+    print(f"[patch] IGClient patch error: {_e}")
+
+
+# ───────────────────────────────────────────────────────────────
+# 4) Override nav_rows to add "Manual Message" button
+# ───────────────────────────────────────────────────────────────
+def nav_rows(back_cb="nav:back", home_cb="nav:home", include_stop=True):
+    row = [
+        B("⬅️ رجوع", cb=back_cb, style="primary"),
+        B("🏠 الرئيسية", cb=home_cb, style="success"),
+    ]
+    rows = [row]
+    rows.append([B("📨 رسائل يدوية", cb="msg:list", style="primary")])
+    if include_stop:
+        rows.append([B("🛑 إنهاء الدورة", cb="act:stop_cycle", style="danger")])
+    return rows
+
+
+# ───────────────────────────────────────────────────────────────
+# 5) Manual Message Feature — Saved Contacts
+# ───────────────────────────────────────────────────────────────
+_pending_manual_msg = {}
+
+
+def get_saved_contacts(tg_id):
+    raw = kv_get(f"saved_contacts_{tg_id}", "[]")
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def save_contact(tg_id, username):
+    uname = str(username or "").strip().lstrip("@").strip()
+    if not uname:
+        return False, "❌ اسم المستخدم فارغ."
+    if not re.match(r"^[A-Za-z0-9._]{1,40}$", uname):
+        return False, f"❌ اسم غير صالح: @{uname}"
+    contacts = get_saved_contacts(tg_id)
+    if any(c.lower() == uname.lower() for c in contacts):
+        return False, f"⚠️ @{uname} محفوظ مسبقاً."
+    contacts.append(uname)
+    kv_set(f"saved_contacts_{tg_id}", json.dumps(contacts, ensure_ascii=False))
+    return True, f"✅ تم حفظ @{uname}"
+
+
+def remove_saved_contact(tg_id, username):
+    contacts = get_saved_contacts(tg_id)
+    low = str(username or "").strip().lstrip("@").lower()
+    new_list = [c for c in contacts if c.lower() != low]
+    if len(new_list) == len(contacts):
+        return False, "❌ غير موجود."
+    kv_set(f"saved_contacts_{tg_id}", json.dumps(new_list, ensure_ascii=False))
+    return True, f"🗑️ تم حذف @{username}"
+
+
+def build_manual_message_panel(tg_id):
+    contacts = get_saved_contacts(tg_id)
+    lines = [
+        "📨 لوحة الرسائل اليدوية",
+        "━━━━━━━━━━━━━━━━━━━━━━",
+        f"• عدد الأسماء المحفوظة: {len(contacts)}",
+        "",
+    ]
+    if contacts:
+        lines.append("📇 الأسماء المحفوظة:")
+        for i, c in enumerate(contacts[:40], 1):
+            lines.append(f"{i}. @{c}")
+        if len(contacts) > 40:
+            lines.append(f"… و{len(contacts) - 40} آخرون.")
+        lines.append("")
+        lines.append("💡 اضغط على اسم لإرسال رسالة له.")
+    else:
+        lines.append("⚠️ لا توجد أسماء محفوظة بعد.")
+        lines.append("اضغط «➕ إضافة اسم» للبدء.")
+
+    rows = []
+    for c in contacts[:30]:
+        rows.append([
+            B(f"💬 @{c}", cb=f"msg:send:{c}", style="primary"),
+            B("🗑️", cb=f"msg:rm:{c}", style="danger"),
+        ])
+    rows.append([B("➕ إضافة اسم", cb="msg:add", style="success")])
+    rows.extend(nav_rows(include_stop=False))
+    return "\n".join(lines)[:3800], InlineKeyboardMarkup(rows)
+
+
+async def _clear_manual_state_on_any_cb(update, context):
+    """يمسح حالة الانتظار عندما يضغط المستخدم أي زر آخر."""
+    try:
+        query = update.callback_query
+        if not query:
+            return
+        data = query.data or ""
+        chat_id = update.effective_chat.id
+        if not data.startswith("msg:"):
+            _pending_manual_msg.pop(chat_id, None)
+    except Exception:
+        pass
+
+
+async def _handle_manual_msg_cb(update, context):
+    query = update.callback_query
+    if not query:
+        return
+    data = query.data or ""
+    chat_id = update.effective_chat.id
+    tg_id = update.effective_user.id if update.effective_user else chat_id
+    msg_id = query.message.message_id if query.message else None
+    try:
+        await query.answer()
+    except Exception:
+        pass
+
+    async def _edit(text, kb):
+        if msg_id:
+            try:
+                await context.application.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id,
+                    text=text[:4000], reply_markup=kb,
+                )
+                return
+            except Exception:
+                pass
+        try:
+            await context.application.bot.send_message(
+                chat_id, text[:4000], reply_markup=kb,
+            )
+        except Exception:
+            pass
+
+    if data == "msg:list":
+        text, kb = build_manual_message_panel(tg_id)
+        await _edit(text, kb)
+        return
+
+    if data == "msg:add":
+        _pending_manual_msg[chat_id] = {"state": "await_username", "msg_id": msg_id}
+        kb = InlineKeyboardMarkup([[B("❌ إلغاء", cb="msg:list", style="danger")]])
+        await _edit(
+            "✍️ أرسل اسم المستخدم في إنستغرام (بدون @ أو معها)\n"
+            "سيتم حفظه للاستخدام لاحقاً.",
+            kb,
+        )
+        return
+
+    if data.startswith("msg:rm:"):
+        uname = data[len("msg:rm:"):]
+        ok, msg = remove_saved_contact(tg_id, uname)
+        try:
+            await context.application.bot.answer_callback_query(
+                callback_query_id=query.id, text=msg, show_alert=False,
+            )
+        except Exception:
+            pass
+        text, kb = build_manual_message_panel(tg_id)
+        await _edit(text, kb)
+        return
+
+    if data.startswith("msg:send:"):
+        uname = data[len("msg:send:"):]
+        _pending_manual_msg[chat_id] = {
+            "state": "await_message",
+            "username": uname,
+            "msg_id": msg_id,
+        }
+        kb = InlineKeyboardMarkup([[B("❌ إلغاء", cb="msg:list", style="danger")]])
+        await _edit(f"💬 اكتب الرسالة التي تريد إرسالها إلى @{uname}:", kb)
+        return
+
+
+async def _handle_manual_msg_text(update, context):
+    if not update.message or not update.message.text:
+        return
+    chat_id = update.effective_chat.id
+    st = _pending_manual_msg.get(chat_id)
+    if not st:
+        return  # لا حالة انتظار — اترك المعالجة للـ handlers العادية
+
+    tg_id = update.effective_user.id if update.effective_user else chat_id
+    text_in = update.message.text.strip()
+    msg_id = st.get("msg_id")
+
+    # امسح رسالة المستخدم
+    try:
+        await update.message.delete()
+    except Exception:
+        pass
+
+    async def _edit(text, kb):
+        if msg_id:
+            try:
+                await context.application.bot.edit_message_text(
+                    chat_id=chat_id, message_id=msg_id,
+                    text=text[:4000], reply_markup=kb,
+                )
+                return
+            except Exception:
+                pass
+        try:
+            await context.application.bot.send_message(
+                chat_id, text[:4000], reply_markup=kb,
+            )
+        except Exception:
+            pass
+
+    if st["state"] == "await_username":
+        ok, msg = save_contact(tg_id, text_in)
+        _pending_manual_msg.pop(chat_id, None)
+        panel_text, kb = build_manual_message_panel(tg_id)
+        await _edit(f"{msg}\n\n{panel_text}", kb)
+        raise ApplicationHandlerStop
+
+    if st["state"] == "await_message":
+        uname = st["username"]
+        _pending_manual_msg.pop(chat_id, None)
+        if pod is None or not pod.ensure_active_loaded():
+            panel_text, kb = build_manual_message_panel(tg_id)
+            await _edit(f"❌ لم تسجل الدخول إلى إنستغرام.\n\n{panel_text}", kb)
+            raise ApplicationHandlerStop
+        ok, err = await retry_async(
+            pod.ig.send_to_user_by_username, uname, text_in,
+            label="send_manual_user", timeout=None, retries=3,
+        )
+        panel_text, kb = build_manual_message_panel(tg_id)
+        if ok:
+            msg = f"✅ تم إرسال الرسالة إلى @{uname}"
+        else:
+            msg = f"❌ فشل: {err}"
+        await _edit(f"{msg}\n\n{panel_text}", kb)
+        raise ApplicationHandlerStop
+
+
+def _pod_register_manual_handlers(app):
+    try:
+        from telegram.ext import CallbackQueryHandler, MessageHandler, filters
+        # 1) امسح الحالة عند أي زر غير msg:
+        app.add_handler(
+            CallbackQueryHandler(_clear_manual_state_on_any_cb),
+            group=-100,
+        )
+        # 2) msg: callbacks
+        app.add_handler(
+            CallbackQueryHandler(_handle_manual_msg_cb, pattern=r"^msg:"),
+            group=-50,
+        )
+        # 3) text handler للرسائل اليدوية
+        app.add_handler(
+            MessageHandler(filters.TEXT & ~filters.COMMAND, _handle_manual_msg_text),
+            group=-50,
+        )
+        print("[patch] manual message handlers registered ✅")
+    except Exception as e:
+        print(f"[patch] handler register failed: {e}")
+
+
+# Monkey-patch Application.run_polling
+try:
+    from telegram.ext import Application as _TgApp
+    if not getattr(_TgApp, "_pod_manual_patched", False):
+        _orig_run_polling = _TgApp.run_polling
+
+        def _patched_run_polling(self, *args, **kwargs):
+            try:
+                _pod_register_manual_handlers(self)
+            except Exception as e:
+                print(f"[patch] register handlers error: {e}")
+            return _orig_run_polling(self, *args, **kwargs)
+
+        _TgApp.run_polling = _patched_run_polling
+        _TgApp._pod_manual_patched = True
+        print("[patch] Application.run_polling monkey-patched ✅")
+except Exception as _e:
+    print(f"[patch] run_polling monkey-patch failed: {_e}")
+
+# ═══════════════════════════════════════════════════════════════
+# End of patch block
+# ═══════════════════════════════════════════════════════════════
+
 if __name__ == "__main__":
     main()
